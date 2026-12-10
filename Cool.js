@@ -1,18 +1,18 @@
 // ==UserScript==
-// @name         AMVGG Pets Sticky Scraper
+// @name         AMVGG Pets Clean Exporter
 // @namespace    https://amvgg.com/
-// @version      4.0.0
-// @description  Собирает питомцев на amvgg.com и удерживает панель экспорта поверх страницы
+// @version      5.0.0
+// @description  Собирает питомцев с amvgg.com и открывает чистое окно экспорта без рекламы сайта
 // @match        *://amvgg.com/*
 // @match        *://*.amvgg.com/*
-// @run-at       document-end
+// @run-at       document-idle
 // @grant        none
 // ==/UserScript==
 
 (() => {
   const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
 
-  function parseCards() {
+  function collectPets() {
     const blocks = Array.from(document.querySelectorAll("div, article, a, li")).filter((el) => {
       const txt = clean(el.innerText);
       const nested = el.querySelectorAll("div, article, li").length;
@@ -20,9 +20,9 @@
         /\bValue\b/i.test(txt) &&
         /\bDemand\b/i.test(txt) &&
         nested > 0 &&
-        nested < 35 &&
+        nested < 40 &&
         txt.length > 15 &&
-        txt.length < 400
+        txt.length < 450
       );
     });
 
@@ -90,85 +90,71 @@
     };
   }
 
-  let closedByUser = false;
-
-  function ensurePanel() {
-    if (closedByUser) return;
-    if (document.getElementById("amvgg-panel")) return;
-
-    const data = parseCards();
-    window.__amvggData = data;
+  function openCleanExport(data) {
     const json = JSON.stringify(data, null, 2);
+    window.__amvggData = data;
 
-    const panel = document.createElement("div");
-    panel.id = "amvgg-panel";
-    Object.assign(panel.style, {
-      position: "fixed",
-      top: "10px",
-      left: "10px",
-      right: "10px",
-      zIndex: "2147483647",
-      background: "#0f172a",
-      color: "#f8fafc",
-      border: "1px solid #334155",
-      borderRadius: "12px",
-      padding: "12px",
-      fontFamily: "system-ui, -apple-system, sans-serif",
-      fontSize: "13px",
-      boxShadow: "0 14px 36px rgba(0,0,0,0.65)",
-    });
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(json).catch(() => {});
+    }
 
-    panel.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <strong>AMVGG Pets: ${data.count} шт.</strong>
-        <button id="amvgg-x" style="background:#334155;color:#fff;border:none;border-radius:6px;padding:4px 9px;">✕</button>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-        <button id="amvgg-scan" style="background:#475569;color:#fff;border:none;border-radius:8px;padding:7px 11px;">Обновить список</button>
-        <button id="amvgg-copy" style="background:#2563eb;color:#fff;border:none;border-radius:8px;padding:7px 11px;">Копировать JSON</button>
-        <button id="amvgg-save" style="background:#16a34a;color:#fff;border:none;border-radius:8px;padding:7px 11px;">Скачать .json</button>
-      </div>
-      <textarea id="amvgg-out" readonly style="width:100%;height:110px;background:#020617;color:#86efac;border:1px solid #1e293b;border-radius:8px;padding:8px;font-family:monospace;font-size:11px;box-sizing:border-box;"></textarea>
-    `;
+    const win = window.open("", "_blank");
+    if (!win) {
+      alert(`AMVGG: найдено ${data.count} питомцев. JSON скопирован в буфер (если не скопировался — разреши всплывающие окна для amvgg.com).`);
+      return;
+    }
 
-    (document.body || document.documentElement).appendChild(panel);
-    panel.querySelector("#amvgg-out").value = json;
-
-    panel.querySelector("#amvgg-x").onclick = () => {
-      closedByUser = true;
-      panel.remove();
-    };
-
-    panel.querySelector("#amvgg-scan").onclick = () => {
-      closedByUser = false;
-      panel.remove();
-      ensurePanel();
-    };
-
-    panel.querySelector("#amvgg-copy").onclick = async (e) => {
-      const ta = panel.querySelector("#amvgg-out");
-      try {
-        await navigator.clipboard.writeText(json);
-      } catch (_) {
-        ta.select();
-        document.execCommand("copy");
+    const escaped = json.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    win.document.open();
+    win.document.write(`<!doctype html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AMVGG Export (${data.count})</title>
+  <style>
+    body { margin:0; padding:16px; background:#0b1120; color:#f8fafc; font-family:system-ui,-apple-system,sans-serif; }
+    .bar { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:12px; align-items:center; }
+    button { padding:10px 14px; border:none; border-radius:10px; font-size:14px; font-weight:600; color:#fff; background:#2563eb; }
+    button.dl { background:#16a34a; }
+    textarea { width:100%; height:75vh; background:#020617; color:#86efac; border:1px solid #1e293b; border-radius:10px; padding:12px; font-family:monospace; font-size:12px; box-sizing:border-box; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <strong>Найдено питомцев: ${data.count}</strong>
+    <button id="cp">Копировать JSON</button>
+    <button class="dl" id="dl">Скачать .json</button>
+  </div>
+  <textarea id="ta" readonly>${escaped}</textarea>
+  <script>
+    const raw = document.getElementById("ta").value;
+    document.getElementById("cp").onclick = async () => {
+      try { await navigator.clipboard.writeText(raw); } catch(e) {
+        const ta = document.getElementById("ta"); ta.select(); document.execCommand("copy");
       }
-      e.target.textContent = "Скопировано ✓";
+      document.getElementById("cp").textContent = "Скопировано ✓";
     };
-
-    panel.querySelector("#amvgg-save").onclick = () => {
-      const blob = new Blob([json], { type: "application/json" });
-      const u = URL.createObjectURL(blob);
+    document.getElementById("dl").onclick = () => {
+      const b = new Blob([raw], { type: "application/json" });
+      const u = URL.createObjectURL(b);
       const a = document.createElement("a");
-      a.href = u;
-      a.download = "amvgg-pets.json";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      a.href = u; a.download = "amvgg-pets.json";
+      document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(u), 1000);
     };
+  <\/script>
+</body>
+</html>`);
+    win.document.close();
   }
 
-  setTimeout(ensurePanel, 800);
-  setInterval(ensurePanel, 2500);
+  let openedOnce = false;
+  setTimeout(() => {
+    if (openedOnce) return;
+    const data = collectPets();
+    if (data.count > 0) {
+      openedOnce = true;
+      openCleanExport(data);
+    }
+  }, 1500);
 })();
