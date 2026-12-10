@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         AMVGG Debug & Dump
+// @name         AMVGG Pets Value Extractor
 // @namespace    https://amvgg.com/
-// @version      8.1.0
-// @description  Показывает debug-данные amvgg.com в удобном блоке на странице и в консоли
+// @version      1.0.0
+// @description  Собирает питомцев и их значения с amvgg.com/values/pets в формате PET_VALUES для Luau
 // @match        *://*/*
 // @run-at       document-end
 // @grant        none
@@ -11,31 +11,97 @@
 (() => {
   if (!location.hostname.includes("amvgg.com")) return;
 
-  const renderDebugPanel = (dump) => {
-    const existing = document.getElementById("__amvgg_debug_panel");
-    if (existing) existing.remove();
+  const humanizeSlug = (slug) =>
+    decodeURIComponent(slug || "")
+      .replace(/_/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
 
-    const textOut = JSON.stringify(dump, null, 2);
-    window.__amvggDebug = dump;
-    window.__amvggDebugJson = textOut;
+  const extractPetsFromPage = () => {
+    const found = new Map();
 
-    try {
-      console.log("[AMVGG Debug JSON]", textOut);
-    } catch (_) {}
+    // 1. Собираем имена всех петов по ссылкам вида /pet/<Name>
+    document.querySelectorAll('a[href*="/pet/"]').forEach((a) => {
+      try {
+        const u = new URL(a.href, location.origin);
+        const m = u.pathname.match(/\/pet\/([^/?#]+)/i);
+        if (m && m[1]) {
+          const name = humanizeSlug(m[1]);
+          if (name && !found.has(name)) {
+            found.set(name, { name, value: null, url: a.href });
+          }
+        }
+      } catch (_) {}
+    });
 
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(textOut).catch(() => {});
+    // 2. Пытаемся вытащить значение Value рядом с названием пета в DOM
+    const walker = document.createTreeWalker(
+      document.body || document.documentElement,
+      NodeFilter.SHOW_ELEMENT
+    );
+
+    const petNamesSorted = Array.from(found.keys()).sort((a, b) => b.length - a.length);
+
+    let el = walker.currentNode;
+    while (el) {
+      const txt = (el.innerText || "").replace(/\s+/g, " ").trim();
+      if (txt.length > 0 && txt.length < 220 && /value/i.test(txt)) {
+        const valMatch = txt.match(/value\s*[:\-]?\s*([0-9]+(?:\.[0-9]+)?)/i);
+        if (valMatch) {
+          const numVal = Number(valMatch[1]);
+          const lowerTxt = txt.toLowerCase();
+          for (const petName of petNamesSorted) {
+            if (lowerTxt.includes(petName)) {
+              const entry = found.get(petName);
+              if (entry && entry.value === null && !Number.isNaN(numVal)) {
+                entry.value = numVal;
+              }
+              break;
+            }
+          }
+        }
+      }
+      el = walker.nextNode();
     }
 
+    return Array.from(found.values());
+  };
+
+  const toLuauBlock = (items) => {
+    const withVal = items.filter((x) => x.value !== null);
+    const lines = [
+      `-- Собрано с ${location.href} (всего найдено ссылок/петов: ${items.length}, с Value на странице: ${withVal.length})`,
+    ];
+
+    for (const item of items) {
+      const v = item.value !== null ? item.value : 0;
+      const safeKey = item.name.replace(/"/g, '\\"');
+      lines.push(
+        `\t["${safeKey}"] = { r_nopotion = ${v}, r_ride = ${v}, r_fly = ${v}, r_fr = ${v}, n_nopotion = ${v}, n_ride = ${v}, n_fly = ${v}, n_fr = ${v}, m_nopotion = ${v}, m_ride = ${v}, m_fly = ${v}, m_fr = ${v} },`
+      );
+    }
+
+    return lines.join("\n");
+  };
+
+  const showPanel = (items) => {
+    const existing = document.getElementById("__amvgg_extractor_panel");
+    if (existing) existing.remove();
+
+    const luauCode = toLuauBlock(items);
+    const withValCount = items.filter((x) => x.value !== null).length;
+    window.__amvggExtractedPets = items;
+    window.__amvggLuauBlock = luauCode;
+
     const panel = document.createElement("div");
-    panel.id = "__amvgg_debug_panel";
+    panel.id = "__amvgg_extractor_panel";
     panel.style.cssText = [
       "position:fixed",
       "bottom:12px",
       "right:12px",
       "z-index:2147483647",
-      "width:min(92vw,420px)",
-      "max-height:70vh",
+      "width:min(94vw,460px)",
       "background:#16181f",
       "color:#f3f5fa",
       "border:1px solid #3a4054",
@@ -49,16 +115,16 @@
       "gap:8px",
     ].join(";");
 
-    const title = document.createElement("div");
-    title.textContent = `AMVGG | chars: ${dump.bodyLength} | pet links: ${dump.petLinksCount}`;
-    title.style.fontWeight = "bold";
+    const info = document.createElement("div");
+    info.textContent = `AMVGG Pets: ${items.length} | С Value: ${withValCount}`;
+    info.style.fontWeight = "bold";
 
     const area = document.createElement("textarea");
-    area.value = textOut;
+    area.value = luauCode;
     area.readOnly = true;
     area.style.cssText = [
       "width:100%",
-      "height:180px",
+      "height:210px",
       "background:#0e1015",
       "color:#9ef0b8",
       "border:1px solid #2b3040",
@@ -68,34 +134,40 @@
       "box-sizing:border-box",
     ].join(";");
 
-    const btnRow = document.createElement("div");
-    btnRow.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
 
     const copyBtn = document.createElement("button");
-    copyBtn.textContent = "Копировать JSON";
+    copyBtn.textContent = "Копировать Luau";
     copyBtn.style.cssText =
       "padding:6px 10px;border:none;border-radius:6px;background:#3a7df0;color:#fff;font-weight:bold;cursor:pointer;";
     copyBtn.addEventListener("click", () => {
       area.focus();
       area.select();
-      let copied = false;
+      let ok = false;
       try {
-        copied = document.execCommand("copy");
+        ok = document.execCommand("copy");
       } catch (_) {}
 
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard
-          .writeText(textOut)
+          .writeText(luauCode)
           .then(() => {
             copyBtn.textContent = "Скопировано!";
           })
           .catch(() => {
-            copyBtn.textContent = copied ? "Скопировано!" : "Выдели вручную";
+            copyBtn.textContent = ok ? "Скопировано!" : "Выделено — скопируй";
           });
       } else {
-        copyBtn.textContent = copied ? "Скопировано!" : "Выдели вручную";
+        copyBtn.textContent = ok ? "Скопировано!" : "Выделено — скопируй";
       }
     });
+
+    const rescanBtn = document.createElement("button");
+    rescanBtn.textContent = "Пересканировать";
+    rescanBtn.style.cssText =
+      "padding:6px 10px;border:none;border-radius:6px;background:#2e9f61;color:#fff;font-weight:bold;cursor:pointer;";
+    rescanBtn.addEventListener("click", () => showPanel(extractPetsFromPage()));
 
     const closeBtn = document.createElement("button");
     closeBtn.textContent = "Закрыть";
@@ -103,29 +175,17 @@
       "padding:6px 10px;border:none;border-radius:6px;background:#363b4d;color:#fff;cursor:pointer;";
     closeBtn.addEventListener("click", () => panel.remove());
 
-    btnRow.appendChild(copyBtn);
-    btnRow.appendChild(closeBtn);
-    panel.appendChild(title);
+    row.appendChild(copyBtn);
+    row.appendChild(rescanBtn);
+    row.appendChild(closeBtn);
+    panel.appendChild(info);
     panel.appendChild(area);
-    panel.appendChild(btnRow);
+    panel.appendChild(row);
 
     (document.body || document.documentElement).appendChild(panel);
   };
 
   setTimeout(() => {
-    const bodyText = (document.body && document.body.innerText) || "";
-    const links = Array.from(document.querySelectorAll("a[href]")).map((a) => a.href);
-    const petLinks = links.filter((h) => /pet/i.test(h));
-
-    const dump = {
-      url: location.href,
-      title: document.title,
-      bodyLength: bodyText.length,
-      petLinksCount: petLinks.length,
-      samplePetLinks: petLinks.slice(0, 15),
-      textPreview: bodyText.replace(/\s+/g, " ").trim().slice(0, 2000),
-    };
-
-    renderDebugPanel(dump);
-  }, 1500);
+    showPanel(extractPetsFromPage());
+  }, 1800);
 })();
