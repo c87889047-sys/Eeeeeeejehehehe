@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         AMVGG Pets Value Exporter
+// @name         AMVGG Pets Value Exporter (Variants)
 // @namespace    https://amvgg.com/
-// @version      1.4.0
-// @description  Постепенно скроллит страницу, накапливает всех петов и экспортирует в Lua и JSON
+// @version      1.5.0
+// @description  Собирает петов с amvgg.com по 12 видам (nopotion, r, f, fr, n, nr, nf, nfr, m, mr, mf, mfr)
 // @match        https://amvgg.com/*
 // @grant        GM_setClipboard
 // @grant        GM_download
@@ -12,10 +12,35 @@
   "use strict";
 
   const VARIANTS = [
-    "r_nopotion", "r_r", "r_f", "r_fr",
-    "n_nopotion", "n_r", "n_f", "n_fr",
-    "m_nopotion", "m_r", "m_f", "m_fr",
+    "nopotion",
+    "r",
+    "f",
+    "fr",
+    "n",
+    "nr",
+    "nf",
+    "nfr",
+    "m",
+    "mr",
+    "mf",
+    "mfr",
   ];
+
+  // Какие кнопки/модификаторы нажимать для каждой комбинации
+  const VARIANT_CLICKS = {
+    nopotion: [],
+    r: ["r"],
+    f: ["f"],
+    fr: ["f", "r"],
+    n: ["n"],
+    nr: ["n", "r"],
+    nf: ["n", "f"],
+    nfr: ["n", "f", "r"],
+    m: ["m"],
+    mr: ["m", "r"],
+    mf: ["m", "f"],
+    mfr: ["m", "f", "r"],
+  };
 
   const IGNORED_NAMES = new Set([
     "value", "demand", "trading", "info", "calculator", "value list",
@@ -45,7 +70,6 @@
   }
 
   function extractName(container, lines) {
-    // 1. Сначала пробуем alt картинки внутри карточки (обычно там чистое имя пета)
     const imgs = [...container.querySelectorAll("img[alt]")];
     for (const img of imgs) {
       const alt = (img.alt || "").trim();
@@ -60,7 +84,6 @@
       }
     }
 
-    // 2. Затем смотрим строки текста внутри карточки
     for (const rawLine of lines) {
       const line = rawLine.trim();
       const low = line.toLowerCase();
@@ -77,40 +100,104 @@
     return "";
   }
 
-  function harvestVisiblePets() {
-    let addedOrUpdated = 0;
+  function findCardButtons(card) {
+    // Ищем внутри карточки кликабельные элементы с текстом F / R / N / M
+    const btns = [...card.querySelectorAll("button, [role='button'], span, div, a")].filter((el) => {
+      if (el.children.length > 1) return false;
+      const t = (el.innerText || "").trim().toLowerCase();
+      return t === "f" || t === "r" || t === "n" || t === "m";
+    });
+
+    const map = {};
+    for (const el of btns) {
+      const t = (el.innerText || "").trim().toLowerCase();
+      if (!map[t]) map[t] = el;
+    }
+    return map;
+  }
+
+  function isActive(el) {
+    if (!el) return false;
+    const aria = el.getAttribute("aria-pressed");
+    if (aria === "true") return true;
+    const cls = String(el.className || "").toLowerCase();
+    return /active|selected|checked|current|bg-/.test(cls);
+  }
+
+  async function setModifiers(btnMap, desired) {
+    const want = new Set(desired);
+    for (const mod of ["n", "m", "f", "r"]) {
+      const el = btnMap[mod];
+      if (!el) continue;
+      const active = isActive(el);
+      const shouldBeActive = want.has(mod);
+      if (active !== shouldBeActive) {
+        el.click();
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    }
+  }
+
+  async function readVariantsForCard(card, baseVal) {
+    const result = {};
+    for (const v of VARIANTS) {
+      result[v] = baseVal;
+    }
+
+    const btnMap = findCardButtons(card);
+    const availableCount = Object.keys(btnMap).length;
+    if (availableCount === 0) {
+      return result;
+    }
+
+    const initialActive = ["n", "m", "f", "r"].filter((m) => btnMap[m] && isActive(btnMap[m]));
+
+    for (const variant of VARIANTS) {
+      await setModifiers(btnMap, VARIANT_CLICKS[variant] || []);
+      const curVal = extractValue(card.innerText || "");
+      if (curVal !== null) {
+        result[variant] = curVal;
+      }
+    }
+
+    // Возвращаем исходное состояние переключателей карточки
+    await setModifiers(btnMap, initialActive);
+    return result;
+  }
+
+  async function harvestVisiblePets() {
+    let changed = 0;
     const nodes = [...document.querySelectorAll("div, li, article, section, a")];
 
     for (const el of nodes) {
       const text = el.innerText || "";
       if (!text || text.length > 600) continue;
 
-      const val = extractValue(text);
-      if (val === null) continue;
+      const baseVal = extractValue(text);
+      if (baseVal === null) continue;
 
       const lines = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       const name = extractName(el, lines);
       const key = slugify(name);
       if (!key || IGNORED_NAMES.has(key)) continue;
 
-      if (!collectedMap.has(key)) {
-        collectedMap.set(key, val);
-        addedOrUpdated++;
-      } else if (collectedMap.get(key) === 0 && val > 0) {
-        collectedMap.set(key, val);
-        addedOrUpdated++;
+      const existing = collectedMap.get(key);
+      if (!existing || (existing.fr === 0 && baseVal > 0)) {
+        const variantsObj = await readVariantsForCard(el, baseVal);
+        collectedMap.set(key, variantsObj);
+        changed++;
       }
     }
 
-    return addedOrUpdated;
+    return changed;
   }
 
   function buildLua(petsMap) {
     const lines = ["return {"];
-    for (const [key, val] of petsMap.entries()) {
+    for (const [key, variantsObj] of petsMap.entries()) {
       lines.push(`\t["${key}"] = {`);
       for (const v of VARIANTS) {
-        lines.push(`\t\t["${v}"] = ${val},`);
+        lines.push(`\t\t["${v}"] = ${variantsObj[v] ?? 0},`);
       }
       lines.push("\t},");
     }
@@ -130,8 +217,8 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  function finishAndExport() {
-    harvestVisiblePets();
+  async function finishAndExport() {
+    await harvestVisiblePets();
 
     const luaText = buildLua(collectedMap);
     const jsonText = JSON.stringify(Object.fromEntries(collectedMap), null, 2);
@@ -143,10 +230,7 @@
       GM_setClipboard(luaText);
     }
 
-    const nonZero = [...collectedMap.values()].filter((v) => v > 0).length;
-    alert(
-      `Готово! Всего петов: ${collectedMap.size} (value > 0: ${nonZero})\nLua скопирован в буфер.`
-    );
+    alert(`Готово! Собрано петов: ${collectedMap.size}\nLua скопирован в буфер.`);
   }
 
   function updateButtonLabel(label) {
@@ -167,7 +251,7 @@
     const stepPx = Math.max(400, Math.floor(window.innerHeight * 0.8));
     let idleSteps = 0;
 
-    harvestVisiblePets();
+    await harvestVisiblePets();
     updateButtonLabel(`Scrolling... (${collectedMap.size}) — Tap to Stop`);
 
     while (!stopRequested) {
@@ -177,7 +261,7 @@
       window.scrollBy({ top: stepPx, behavior: "instant" });
       await new Promise((r) => setTimeout(r, 350));
 
-      harvestVisiblePets();
+      await harvestVisiblePets();
       updateButtonLabel(`Scrolling... (${collectedMap.size}) — Tap to Stop`);
 
       const afterY = window.scrollY;
@@ -197,7 +281,7 @@
     isRunning = false;
     stopRequested = false;
     updateButtonLabel("Export Pets (Lua + JSON)");
-    finishAndExport();
+    await finishAndExport();
   }
 
   function addButton() {
