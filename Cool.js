@@ -1,17 +1,18 @@
 // ==UserScript==
-// @name         AMVGG Pets Scraper
+// @name         AMVGG Pets Auto Scraper
 // @namespace    https://amvgg.com/
-// @version      1.0.0
-// @description  Собирает список питомцев, значения и спрос с amvgg.com
-// @match        https://amvgg.com/*
+// @version      2.0.0
+// @description  Автоматически парсит питомцев на amvgg.com и открывает окно экспорта
+// @match        *://amvgg.com/*
 // @match        *://*.amvgg.com/*
+// @run-at       document-idle
 // @grant        none
 // ==/UserScript==
 
 (() => {
   const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
 
-  function scrapePets() {
+  function collectPets() {
     const selectors = [
       "[data-pet]",
       "[class*='pet-card']",
@@ -36,8 +37,14 @@
       const root = document.querySelector("main") || document.body;
       elements = Array.from(root.querySelectorAll("div, article, li")).filter((el) => {
         const txt = clean(el.innerText);
-        const children = el.querySelectorAll("div, article, li").length;
-        return /\d/.test(txt) && children > 0 && children < 15 && txt.length > 6 && txt.length < 300;
+        const childCount = el.querySelectorAll("div, article, li").length;
+        return (
+          /\d/.test(txt) &&
+          childCount > 0 &&
+          childCount < 14 &&
+          txt.length > 5 &&
+          txt.length < 260
+        );
       });
     }
 
@@ -49,82 +56,129 @@
       if (!rawText || seen.has(rawText)) continue;
       seen.add(rawText);
 
-      const titleEl = el.querySelector("h1, h2, h3, h4, [class*='name'], [class*='title']") || el;
-      const name = clean(titleEl.innerText).split(/\s{2,}|\n/)[0] || rawText.split(" ")[0];
+      const lines = el.innerText
+        .split("\n")
+        .map(clean)
+        .filter(Boolean);
+
+      const titleEl =
+        el.querySelector("h1, h2, h3, h4, [class*='name'], [class*='title']") || el;
+      const name =
+        clean(titleEl.innerText).split(/\s{2,}|\n/)[0] || lines[0] || rawText;
 
       const starMatch = rawText.match(/[★☆]{1,5}/);
       const demand = starMatch
         ? starMatch[0]
-        : clean(el.querySelector("[class*='demand'], [data-demand]")?.innerText) || null;
+        : clean(el.querySelector("[class*='demand'], [data-demand]")?.innerText) ||
+          null;
 
-      const values = [];
-      for (const m of rawText.matchAll(/\b(Regular|Standard|Normal|Neon|Mega|FR|R|F)\b[:\s-]*(\d+(?:\.\d+)?)/gi)) {
-        values.push({ variant: m[1].toLowerCase(), value: Number(m[2]) });
-      }
+      const numbers = Array.from(rawText.matchAll(/\b\d+(?:\.\d+)?\b/g)).map((m) =>
+        Number(m[0])
+      );
 
-      if (values.length === 0) {
-        for (const m of rawText.matchAll(/\b\d+\.\d+\b|\b\d{2,}\b/g)) {
-          values.push({ variant: `val_${values.length + 1}`, value: Number(m[0]) });
-        }
-      }
-
-      const link = el.tagName === "A" ? el.href : el.querySelector("a[href]")?.href || null;
+      const link =
+        el.tagName === "A" ? el.href : el.querySelector("a[href]")?.href || null;
 
       pets.push({
-        site: "amvgg.com",
         name,
-        values,
+        values: numbers,
         demand,
+        lines,
         url: link,
       });
     }
 
-    const data = {
-      source: location.href,
+    return {
+      site: "amvgg.com",
+      url: location.href,
       scrapedAt: new Date().toISOString(),
       count: pets.length,
       pets,
     };
-
-    const json = JSON.stringify(data, null, 2);
-
-    const blob = new Blob([json], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "amvgg-pets.json";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(json).catch(() => {});
-    }
-
-    window.__amvggPets = data;
-    alert(`AMVGG: собрано ${pets.length} записей. JSON скачан и скопирован в буфер.`);
-    return data;
   }
 
-  // Добавляем плавающую кнопку запуска прямо на страницу amvgg.com
-  const btn = document.createElement("button");
-  btn.textContent = "Export Pets JSON";
-  Object.assign(btn.style, {
-    position: "fixed",
-    bottom: "16px",
-    right: "16px",
-    zIndex: "999999",
-    padding: "10px 14px",
-    borderRadius: "10px",
-    border: "none",
-    background: "#2563eb",
-    color: "#fff",
-    fontWeight: "600",
-    fontSize: "13px",
-    cursor: "pointer",
-    boxShadow: "0 4px 14px rgba(0,0,0,0.35)",
-  });
-  btn.addEventListener("click", scrapePets);
-  document.body.appendChild(btn);
+  function showPanel(payload) {
+    document.getElementById("amvgg-scraper-box")?.remove();
+
+    const jsonText = JSON.stringify(payload, null, 2);
+
+    const box = document.createElement("div");
+    box.id = "amvgg-scraper-box";
+    Object.assign(box.style, {
+      position: "fixed",
+      top: "12px",
+      left: "12px",
+      right: "12px",
+      zIndex: "2147483647",
+      background: "#111827",
+      color: "#f9fafb",
+      border: "1px solid #374151",
+      borderRadius: "12px",
+      padding: "12px",
+      fontFamily: "system-ui, -apple-system, sans-serif",
+      fontSize: "13px",
+      boxShadow: "0 12px 32px rgba(0,0,0,0.6)",
+    });
+
+    box.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+        <strong>AMVGG Scraper — найдено: ${payload.count}</strong>
+        <button id="amvgg-close-btn" style="background:#374151;color:#fff;border:none;border-radius:8px;padding:4px 10px;cursor:pointer;">✕</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+        <button id="amvgg-rescan-btn" style="background:#4b5563;color:#fff;border:none;border-radius:8px;padding:7px 12px;cursor:pointer;">Пересканировать</button>
+        <button id="amvgg-copy-btn" style="background:#2563eb;color:#fff;border:none;border-radius:8px;padding:7px 12px;cursor:pointer;">Копировать JSON</button>
+        <button id="amvgg-dl-btn" style="background:#059669;color:#fff;border:none;border-radius:8px;padding:7px 12px;cursor:pointer;">Скачать .json</button>
+      </div>
+      <textarea id="amvgg-json-area" readonly style="width:100%;height:130px;background:#030712;color:#a7f3d0;border:1px solid #1f2937;border-radius:8px;padding:8px;font-family:monospace;font-size:11px;box-sizing:border-box;"></textarea>
+    `;
+
+    document.body.appendChild(box);
+    box.querySelector("#amvgg-json-area").value = jsonText;
+
+    box.querySelector("#amvgg-close-btn").onclick = () => box.remove();
+
+    box.querySelector("#amvgg-rescan-btn").onclick = () => {
+      const fresh = collectPets();
+      window.__amvggPets = fresh;
+      showPanel(fresh);
+    };
+
+    box.querySelector("#amvgg-copy-btn").onclick = async () => {
+      const area = box.querySelector("#amvgg-json-area");
+      try {
+        await navigator.clipboard.writeText(jsonText);
+      } catch (_) {
+        area.select();
+        document.execCommand("copy");
+      }
+      box.querySelector("#amvgg-copy-btn").textContent = "Скопировано ✓";
+    };
+
+    box.querySelector("#amvgg-dl-btn").onclick = () => {
+      const blob = new Blob([jsonText], { type: "application/json" });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = "amvgg-pets.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    };
+  }
+
+  function run() {
+    setTimeout(() => {
+      const data = collectPets();
+      window.__amvggPets = data;
+      showPanel(data);
+    }, 1200);
+  }
+
+  if (document.readyState === "complete") {
+    run();
+  } else {
+    window.addEventListener("load", run, { once: true });
+  }
 })();
