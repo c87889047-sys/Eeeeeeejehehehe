@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMVGG Pets Value Exporter
 // @namespace    https://amvgg.com/
-// @version      1.1.0
+// @version      1.2.0
 // @description  Собирает значения петов с amvgg.com и экспортирует в Lua и JSON
 // @match        https://amvgg.com/*
 // @grant        GM_setClipboard
@@ -19,7 +19,7 @@
 
   const UI_NOISE = new Set([
     "value", "demand", "trading", "info", "calculator", "value list",
-    "login", "search pets...", "f", "r", "n", "m", "showing all 809 pets",
+    "login", "search pets...", "f", "r", "n", "m",
   ]);
 
   function slugify(name) {
@@ -31,57 +31,85 @@
       .replace(/^_+|_+$/g, "");
   }
 
-  function parseValueFromText(text) {
-    // Ищем "Value 0.003" или "Value: 5.6"
-    const m = String(text || "").match(/\bvalue\b[:\s]*([0-9]+(?:[.,][0-9]+)?)/i);
-    if (!m) return null;
-    const num = parseFloat(m[1].replace(",", "."));
-    return Number.isFinite(num) ? num : null;
+  function extractValueFromLines(lines) {
+    // 1. Ищем "Value 0.003" в одной строке
+    for (const line of lines) {
+      const m = line.match(/\bvalue\b[:\s]*([0-9]+(?:[.,][0-9]+)?)/i);
+      if (m) {
+        const num = parseFloat(m[1].replace(",", "."));
+        if (Number.isFinite(num)) return num;
+      }
+    }
+    // 2. Ищем строку "Value" и следующее за ней число
+    for (let i = 0; i < lines.length - 1; i++) {
+      if (/^value\b/i.test(lines[i].trim())) {
+        const m = lines[i + 1].trim().match(/^([0-9]+(?:[.,][0-9]+)?)$/);
+        if (m) {
+          const num = parseFloat(m[1].replace(",", "."));
+          if (Number.isFinite(num)) return num;
+        }
+      }
+    }
+    return null;
   }
 
   function findPetName(card, lines) {
-    // Ищем осмысленную строку названия пета (не служебную и не Value/Demand)
-    for (const line of lines) {
-      const low = line.toLowerCase().trim();
-      if (!low || UI_NOISE.has(low)) continue;
-      if (/^value\b/i.test(low) || /^demand\b/i.test(low)) continue;
-      if (/^[0-9]+([.,][0-9]+)?$/.test(low)) continue;
-      if (/^\d+\s*(months?|days?|weeks?|years?)\s*ago$/i.test(low)) continue;
-      if (/^[a-z0-9 _-]{2,50}$/i.test(line)) {
-        return line.trim();
+    // Сначала пробуем img[alt] (часто там лежит чистое имя пета вроде "Dog" или "Mahi Mahi")
+    const imgs = [...card.querySelectorAll("img[alt]")];
+    for (const img of imgs) {
+      const alt = (img.alt || "").trim();
+      const low = alt.toLowerCase();
+      if (
+        alt.length >= 2 &&
+        alt.length <= 60 &&
+        !UI_NOISE.has(low) &&
+        !/icon|badge|potion|fly|ride|neon|mega|star|demand|value/i.test(low)
+      ) {
+        return alt;
       }
     }
 
-    // Фолбэк по img alt / title внутри карточки
-    const img = card.querySelector("img[alt]");
-    if (img && img.alt && !UI_NOISE.has(img.alt.toLowerCase().trim())) {
-      return img.alt.trim();
+    // Потом ищем подходящую текстовую строку
+    for (const line of lines) {
+      const clean = line.trim();
+      const low = clean.toLowerCase();
+      if (!clean || UI_NOISE.has(low)) continue;
+      if (/^value\b/i.test(low) || /^demand\b/i.test(low)) continue;
+      if (/^showing all\b/i.test(low)) continue;
+      if (/^[0-9]+([.,][0-9]+)?$/.test(clean)) continue;
+      if (/^\d+\s*(months?|days?|weeks?|years?|hours?|mins?)\s*ago$/i.test(low)) continue;
+      if (/^[a-z0-9 '&-]{2,60}$/i.test(clean)) {
+        return clean;
+      }
     }
+
     return "";
   }
 
   function scrapePets() {
     const map = new Map();
-    const allElements = [...document.querySelectorAll("div, li, article, section")];
+    const candidates = [...document.querySelectorAll("div, li, article, section, a, button")];
 
-    // Берём самые "узкие" контейнеры, у которых есть слово Value и число,
-    // но нет вложенных контейнеров с таким же "Value <число>"
-    const leafCards = allElements.filter((el) => {
+    // Ищем элементы, у которых в innerText есть слово "Value", но нет вложенных элементов с "Value"
+    const cards = candidates.filter((el) => {
       const txt = el.innerText || "";
-      if (!/\bvalue\b[:\s]*[0-9]+([.,][0-9]+)?/i.test(txt)) return false;
-      const hasInnerValueCard = [...el.querySelectorAll("div, li, article, section")].some(
-        (child) => /\bvalue\b[:\s]*[0-9]+([.,][0-9]+)?/i.test(child.innerText || "")
-      );
-      return !hasInnerValueCard;
+      if (!/\bvalue\b/i.test(txt)) return false;
+      if (txt.length > 500) return false;
+      const children = [...el.querySelectorAll("div, li, article, section, a, button")];
+      const hasInnerWithValue = children.some((ch) => {
+        const cTxt = ch.innerText || "";
+        return /\bvalue\b/i.test(cTxt) && cTxt.length <= 500;
+      });
+      return !hasInnerWithValue;
     });
 
-    for (const card of leafCards) {
+    for (const card of cards) {
       const lines = (card.innerText || "")
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean);
 
-      const val = parseValueFromText(card.innerText || "");
+      const val = extractValueFromLines(lines);
       if (val === null) continue;
 
       const petName = findPetName(card, lines);
@@ -93,7 +121,7 @@
       }
     }
 
-    return map;
+    return { map, cardsCount: cards.length };
   }
 
   function buildLua(petsMap) {
@@ -122,7 +150,7 @@
   }
 
   function runExport() {
-    const petsMap = scrapePets();
+    const { map: petsMap, cardsCount } = scrapePets();
     const luaText = buildLua(petsMap);
     const jsonText = JSON.stringify(Object.fromEntries(petsMap), null, 2);
 
@@ -133,8 +161,11 @@
       GM_setClipboard(luaText);
     }
 
+    console.log("AMVGG cards found:", cardsCount, "pets exported:", petsMap.size);
     const nonZero = [...petsMap.values()].filter((v) => v > 0).length;
-    alert(`Готово! Найдено: ${petsMap.size}, с value > 0: ${nonZero}. Lua скопирован в буфер.`);
+    alert(
+      `Карточек с Value: ${cardsCount}\nНайдено петов: ${petsMap.size} (value > 0: ${nonZero})\nLua скопирован в буфер.`
+    );
   }
 
   function addButton() {
