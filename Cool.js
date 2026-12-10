@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AMVGG Pets Value Extractor
 // @namespace    https://amvgg.com/
-// @version      1.0.0
-// @description  Собирает питомцев и их значения с amvgg.com/values/pets в формате PET_VALUES для Luau
+// @version      1.1.0
+// @description  Собирает питомцев с amvgg.com/values/pets, показывает наш оффер и сидит внизу слева
 // @match        *://*/*
 // @run-at       document-end
 // @grant        none
@@ -10,6 +10,11 @@
 
 (() => {
   if (!location.hostname.includes("amvgg.com")) return;
+
+  // Здесь можно отмечать наши выбранные названия петов в нижнем регистре, чтобы видеть «Наш оффер»
+  const OUR_OFFER_PETS = new Set([
+    // например: "bat dragon", "shadow dragon", "cow"
+  ]);
 
   const humanizeSlug = (slug) =>
     decodeURIComponent(slug || "")
@@ -21,7 +26,6 @@
   const extractPetsFromPage = () => {
     const found = new Map();
 
-    // 1. Собираем имена всех петов по ссылкам вида /pet/<Name>
     document.querySelectorAll('a[href*="/pet/"]').forEach((a) => {
       try {
         const u = new URL(a.href, location.origin);
@@ -35,7 +39,6 @@
       } catch (_) {}
     });
 
-    // 2. Пытаемся вытащить значение Value рядом с названием пета в DOM
     const walker = document.createTreeWalker(
       document.body || document.documentElement,
       NodeFilter.SHOW_ELEMENT
@@ -68,6 +71,32 @@
     return Array.from(found.values());
   };
 
+  const calcOurOffer = (items) => {
+    if (!OUR_OFFER_PETS.size) {
+      return { count: 0, total: 0, missing: [] };
+    }
+    const mapByName = new Map(items.map((x) => [x.name, x.value]));
+    let total = 0;
+    let count = 0;
+    const missing = [];
+
+    for (const petName of OUR_OFFER_PETS) {
+      count += 1;
+      const v = mapByName.get(petName);
+      if (typeof v === "number") {
+        total += v;
+      } else {
+        missing.push(petName);
+      }
+    }
+
+    return {
+      count,
+      total: Math.round(total * 1000) / 1000,
+      missing,
+    };
+  };
+
   const toLuauBlock = (items) => {
     const withVal = items.filter((x) => x.value !== null);
     const lines = [
@@ -90,18 +119,20 @@
     if (existing) existing.remove();
 
     const luauCode = toLuauBlock(items);
+    const offer = calcOurOffer(items);
     const withValCount = items.filter((x) => x.value !== null).length;
     window.__amvggExtractedPets = items;
     window.__amvggLuauBlock = luauCode;
+    window.__amvggOurOffer = offer;
 
     const panel = document.createElement("div");
     panel.id = "__amvgg_extractor_panel";
     panel.style.cssText = [
       "position:fixed",
       "bottom:12px",
-      "right:12px",
+      "left:12px",
       "z-index:2147483647",
-      "width:min(94vw,460px)",
+      "width:min(94vw,440px)",
       "background:#16181f",
       "color:#f3f5fa",
       "border:1px solid #3a4054",
@@ -119,12 +150,21 @@
     info.textContent = `AMVGG Pets: ${items.length} | С Value: ${withValCount}`;
     info.style.fontWeight = "bold";
 
+    const ourOfferBox = document.createElement("div");
+    ourOfferBox.style.cssText =
+      "background:#1f2433;border:1px solid #343c54;border-radius:6px;padding:6px 8px;color:#b8d0ff;font-size:11px;";
+    ourOfferBox.textContent = offer.count
+      ? `Наш оффер: ${offer.count} шт. | Сумма: ${offer.total}${
+          offer.missing.length ? ` (без value: ${offer.missing.join(", ")})` : ""
+        }`
+      : `Наш оффер: 0 шт. (впиши имена в OUR_OFFER_PETS в коде)`;
+
     const area = document.createElement("textarea");
     area.value = luauCode;
     area.readOnly = true;
     area.style.cssText = [
       "width:100%",
-      "height:210px",
+      "height:190px",
       "background:#0e1015",
       "color:#9ef0b8",
       "border:1px solid #2b3040",
@@ -179,6 +219,7 @@
     row.appendChild(rescanBtn);
     row.appendChild(closeBtn);
     panel.appendChild(info);
+    panel.appendChild(ourOfferBox);
     panel.appendChild(area);
     panel.appendChild(row);
 
