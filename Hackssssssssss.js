@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMVGG Pets Value Exporter
 // @namespace    https://amvgg.com/
-// @version      1.2.0
+// @version      1.3.0
 // @description  Собирает значения петов с amvgg.com и экспортирует в Lua и JSON
 // @match        https://amvgg.com/*
 // @grant        GM_setClipboard
@@ -17,9 +17,10 @@
     "m_nopotion", "m_r", "m_f", "m_fr",
   ];
 
-  const UI_NOISE = new Set([
+  const IGNORED_NAMES = new Set([
     "value", "demand", "trading", "info", "calculator", "value list",
-    "login", "search pets...", "f", "r", "n", "m",
+    "login", "search pets", "search pets...", "f", "r", "n", "m",
+    "fr", "need trade help?", "join now!",
   ]);
 
   function slugify(name) {
@@ -31,55 +32,42 @@
       .replace(/^_+|_+$/g, "");
   }
 
-  function extractValueFromLines(lines) {
-    // 1. Ищем "Value 0.003" в одной строке
-    for (const line of lines) {
-      const m = line.match(/\bvalue\b[:\s]*([0-9]+(?:[.,][0-9]+)?)/i);
-      if (m) {
-        const num = parseFloat(m[1].replace(",", "."));
-        if (Number.isFinite(num)) return num;
-      }
-    }
-    // 2. Ищем строку "Value" и следующее за ней число
-    for (let i = 0; i < lines.length - 1; i++) {
-      if (/^value\b/i.test(lines[i].trim())) {
-        const m = lines[i + 1].trim().match(/^([0-9]+(?:[.,][0-9]+)?)$/);
-        if (m) {
-          const num = parseFloat(m[1].replace(",", "."));
-          if (Number.isFinite(num)) return num;
-        }
-      }
-    }
-    return null;
+  function extractValue(text) {
+    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    // Ищем "Value 5.6" или "Value: 0.003"
+    const m = clean.match(/\bvalue\b[:\s]*([0-9]+(?:[.,][0-9]+)?)/i);
+    if (!m) return null;
+    const num = parseFloat(m[1].replace(",", "."));
+    return Number.isFinite(num) ? num : null;
   }
 
-  function findPetName(card, lines) {
-    // Сначала пробуем img[alt] (часто там лежит чистое имя пета вроде "Dog" или "Mahi Mahi")
-    const imgs = [...card.querySelectorAll("img[alt]")];
+  function extractName(container, lines) {
+    // 1. Пробуем строки текста (обычно имя пета идёт первой осмысленной строкой в карточке)
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      const low = line.toLowerCase();
+      if (!line || IGNORED_NAMES.has(low)) continue;
+      if (/^value\b/i.test(low) || /^demand\b/i.test(low)) continue;
+      if (/^showing all\b/i.test(low)) continue;
+      if (/^[0-9]+([.,][0-9]+)?$/.test(line)) continue;
+      if (/^\d+\s*(months?|days?|weeks?|years?|hours?|mins?|sec)\s*ago$/i.test(low)) continue;
+      if (line.length >= 2 && line.length <= 50 && /[a-z]/i.test(line)) {
+        return line;
+      }
+    }
+
+    // 2. Фолбэк: alt у картинки внутри карточки
+    const imgs = [...container.querySelectorAll("img[alt]")];
     for (const img of imgs) {
       const alt = (img.alt || "").trim();
       const low = alt.toLowerCase();
       if (
         alt.length >= 2 &&
-        alt.length <= 60 &&
-        !UI_NOISE.has(low) &&
+        alt.length <= 50 &&
+        !IGNORED_NAMES.has(low) &&
         !/icon|badge|potion|fly|ride|neon|mega|star|demand|value/i.test(low)
       ) {
         return alt;
-      }
-    }
-
-    // Потом ищем подходящую текстовую строку
-    for (const line of lines) {
-      const clean = line.trim();
-      const low = clean.toLowerCase();
-      if (!clean || UI_NOISE.has(low)) continue;
-      if (/^value\b/i.test(low) || /^demand\b/i.test(low)) continue;
-      if (/^showing all\b/i.test(low)) continue;
-      if (/^[0-9]+([.,][0-9]+)?$/.test(clean)) continue;
-      if (/^\d+\s*(months?|days?|weeks?|years?|hours?|mins?)\s*ago$/i.test(low)) continue;
-      if (/^[a-z0-9 '&-]{2,60}$/i.test(clean)) {
-        return clean;
       }
     }
 
@@ -88,40 +76,29 @@
 
   function scrapePets() {
     const map = new Map();
-    const candidates = [...document.querySelectorAll("div, li, article, section, a, button")];
+    const nodes = [...document.querySelectorAll("div, li, article, section, a")];
 
-    // Ищем элементы, у которых в innerText есть слово "Value", но нет вложенных элементов с "Value"
-    const cards = candidates.filter((el) => {
-      const txt = el.innerText || "";
-      if (!/\bvalue\b/i.test(txt)) return false;
-      if (txt.length > 500) return false;
-      const children = [...el.querySelectorAll("div, li, article, section, a, button")];
-      const hasInnerWithValue = children.some((ch) => {
-        const cTxt = ch.innerText || "";
-        return /\bvalue\b/i.test(cTxt) && cTxt.length <= 500;
-      });
-      return !hasInnerWithValue;
-    });
+    for (const el of nodes) {
+      const text = el.innerText || "";
+      if (!text || text.length > 600) continue;
 
-    for (const card of cards) {
-      const lines = (card.innerText || "")
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-
-      const val = extractValueFromLines(lines);
+      const val = extractValue(text);
       if (val === null) continue;
 
-      const petName = findPetName(card, lines);
-      const key = slugify(petName);
+      const lines = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const name = extractName(el, lines);
+      const key = slugify(name);
       if (!key) continue;
 
-      if (!map.has(key) || (map.get(key) === 0 && val > 0)) {
+      // Если ключ уже есть, сохраняем ненулевое значение
+      if (!map.has(key)) {
+        map.set(key, val);
+      } else if (map.get(key) === 0 && val > 0) {
         map.set(key, val);
       }
     }
 
-    return { map, cardsCount: cards.length };
+    return map;
   }
 
   function buildLua(petsMap) {
@@ -150,7 +127,7 @@
   }
 
   function runExport() {
-    const { map: petsMap, cardsCount } = scrapePets();
+    const petsMap = scrapePets();
     const luaText = buildLua(petsMap);
     const jsonText = JSON.stringify(Object.fromEntries(petsMap), null, 2);
 
@@ -161,11 +138,8 @@
       GM_setClipboard(luaText);
     }
 
-    console.log("AMVGG cards found:", cardsCount, "pets exported:", petsMap.size);
     const nonZero = [...petsMap.values()].filter((v) => v > 0).length;
-    alert(
-      `Карточек с Value: ${cardsCount}\nНайдено петов: ${petsMap.size} (value > 0: ${nonZero})\nLua скопирован в буфер.`
-    );
+    alert(`Найдено петов: ${petsMap.size} (value > 0: ${nonZero})\nLua скопирован в буфер.`);
   }
 
   function addButton() {
