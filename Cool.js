@@ -1,89 +1,82 @@
 // ==UserScript==
-// @name         AMVGG Pets Auto Scraper
+// @name         AMVGG Pets Sticky Scraper
 // @namespace    https://amvgg.com/
-// @version      2.0.0
-// @description  Автоматически парсит питомцев на amvgg.com и открывает окно экспорта
+// @version      4.0.0
+// @description  Собирает питомцев на amvgg.com и удерживает панель экспорта поверх страницы
 // @match        *://amvgg.com/*
 // @match        *://*.amvgg.com/*
-// @run-at       document-idle
+// @run-at       document-end
 // @grant        none
 // ==/UserScript==
 
 (() => {
   const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
 
-  function collectPets() {
-    const selectors = [
-      "[data-pet]",
-      "[class*='pet-card']",
-      "[class*='PetCard']",
-      "[class*='value-card']",
-      "[class*='item-card']",
-      "table tbody tr",
-      "main a[href*='/values/pets/']",
-      "main a[href*='/pet/']",
-    ];
+  function parseCards() {
+    const blocks = Array.from(document.querySelectorAll("div, article, a, li")).filter((el) => {
+      const txt = clean(el.innerText);
+      const nested = el.querySelectorAll("div, article, li").length;
+      return (
+        /\bValue\b/i.test(txt) &&
+        /\bDemand\b/i.test(txt) &&
+        nested > 0 &&
+        nested < 35 &&
+        txt.length > 15 &&
+        txt.length < 400
+      );
+    });
 
-    let elements = [];
-    for (const sel of selectors) {
-      const found = Array.from(document.querySelectorAll(sel));
-      if (found.length >= 3) {
-        elements = found;
-        break;
-      }
-    }
-
-    if (elements.length === 0) {
-      const root = document.querySelector("main") || document.body;
-      elements = Array.from(root.querySelectorAll("div, article, li")).filter((el) => {
-        const txt = clean(el.innerText);
-        const childCount = el.querySelectorAll("div, article, li").length;
-        return (
-          /\d/.test(txt) &&
-          childCount > 0 &&
-          childCount < 14 &&
-          txt.length > 5 &&
-          txt.length < 260
-        );
-      });
-    }
+    const leafCards = blocks.filter(
+      (el) => !blocks.some((other) => other !== el && el.contains(other))
+    );
 
     const seen = new Set();
     const pets = [];
 
-    for (const el of elements) {
-      const rawText = clean(el.innerText);
-      if (!rawText || seen.has(rawText)) continue;
-      seen.add(rawText);
+    for (const card of leafCards) {
+      const text = clean(card.innerText);
+      if (!text || seen.has(text)) continue;
+      seen.add(text);
 
-      const lines = el.innerText
-        .split("\n")
-        .map(clean)
-        .filter(Boolean);
+      const valueMatch = text.match(/\bValue\s+([0-9]+(?:\.[0-9]+)?)/i);
+      const value = valueMatch ? Number(valueMatch[1]) : null;
 
-      const titleEl =
-        el.querySelector("h1, h2, h3, h4, [class*='name'], [class*='title']") || el;
-      const name =
-        clean(titleEl.innerText).split(/\s{2,}|\n/)[0] || lines[0] || rawText;
+      let name = null;
+      if (valueMatch) {
+        name = clean(text.slice(0, valueMatch.index)) || null;
+      }
+      if (!name) {
+        const h = card.querySelector("h1, h2, h3, h4, strong");
+        name = h ? clean(h.innerText) : text.split("Value")[0].trim();
+      }
 
-      const starMatch = rawText.match(/[★☆]{1,5}/);
-      const demand = starMatch
-        ? starMatch[0]
-        : clean(el.querySelector("[class*='demand'], [data-demand]")?.innerText) ||
-          null;
+      const starMatch = text.match(/[★☆]{1,5}/);
+      let demand = starMatch ? starMatch[0] : null;
+      if (!demand) {
+        const dMatch = text.match(
+          /\bDemand\s+([^\n]+?)(?=\s+(?:F\s+R\s+N\s+M|\d+\s+(?:sec|min|hour|day|week|month|year)s?\s+ago|$))/i
+        );
+        if (dMatch) demand = clean(dMatch[1]);
+      }
 
-      const numbers = Array.from(rawText.matchAll(/\b\d+(?:\.\d+)?\b/g)).map((m) =>
-        Number(m[0])
+      const mods = Array.from(card.querySelectorAll("button, span, a"))
+        .map((n) => clean(n.innerText))
+        .filter((t) => /^(F|R|N|M)$/.test(t));
+
+      const ageMatch = text.match(
+        /\b\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago\b/i
       );
+      const updatedAgo = ageMatch ? ageMatch[0] : null;
 
-      const link =
-        el.tagName === "A" ? el.href : el.querySelector("a[href]")?.href || null;
+      const link = card.tagName === "A" ? card.href : card.querySelector("a[href]")?.href || null;
 
       pets.push({
         name,
-        values: numbers,
+        value,
         demand,
-        lines,
+        demandStars: starMatch ? (starMatch[0].match(/★/g) || []).length : null,
+        mods: Array.from(new Set(mods)),
+        updatedAgo,
         url: link,
       });
     }
@@ -97,88 +90,85 @@
     };
   }
 
-  function showPanel(payload) {
-    document.getElementById("amvgg-scraper-box")?.remove();
+  let closedByUser = false;
 
-    const jsonText = JSON.stringify(payload, null, 2);
+  function ensurePanel() {
+    if (closedByUser) return;
+    if (document.getElementById("amvgg-panel")) return;
 
-    const box = document.createElement("div");
-    box.id = "amvgg-scraper-box";
-    Object.assign(box.style, {
+    const data = parseCards();
+    window.__amvggData = data;
+    const json = JSON.stringify(data, null, 2);
+
+    const panel = document.createElement("div");
+    panel.id = "amvgg-panel";
+    Object.assign(panel.style, {
       position: "fixed",
-      top: "12px",
-      left: "12px",
-      right: "12px",
+      top: "10px",
+      left: "10px",
+      right: "10px",
       zIndex: "2147483647",
-      background: "#111827",
-      color: "#f9fafb",
-      border: "1px solid #374151",
+      background: "#0f172a",
+      color: "#f8fafc",
+      border: "1px solid #334155",
       borderRadius: "12px",
       padding: "12px",
       fontFamily: "system-ui, -apple-system, sans-serif",
       fontSize: "13px",
-      boxShadow: "0 12px 32px rgba(0,0,0,0.6)",
+      boxShadow: "0 14px 36px rgba(0,0,0,0.65)",
     });
 
-    box.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
-        <strong>AMVGG Scraper — найдено: ${payload.count}</strong>
-        <button id="amvgg-close-btn" style="background:#374151;color:#fff;border:none;border-radius:8px;padding:4px 10px;cursor:pointer;">✕</button>
+    panel.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <strong>AMVGG Pets: ${data.count} шт.</strong>
+        <button id="amvgg-x" style="background:#334155;color:#fff;border:none;border-radius:6px;padding:4px 9px;">✕</button>
       </div>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
-        <button id="amvgg-rescan-btn" style="background:#4b5563;color:#fff;border:none;border-radius:8px;padding:7px 12px;cursor:pointer;">Пересканировать</button>
-        <button id="amvgg-copy-btn" style="background:#2563eb;color:#fff;border:none;border-radius:8px;padding:7px 12px;cursor:pointer;">Копировать JSON</button>
-        <button id="amvgg-dl-btn" style="background:#059669;color:#fff;border:none;border-radius:8px;padding:7px 12px;cursor:pointer;">Скачать .json</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <button id="amvgg-scan" style="background:#475569;color:#fff;border:none;border-radius:8px;padding:7px 11px;">Обновить список</button>
+        <button id="amvgg-copy" style="background:#2563eb;color:#fff;border:none;border-radius:8px;padding:7px 11px;">Копировать JSON</button>
+        <button id="amvgg-save" style="background:#16a34a;color:#fff;border:none;border-radius:8px;padding:7px 11px;">Скачать .json</button>
       </div>
-      <textarea id="amvgg-json-area" readonly style="width:100%;height:130px;background:#030712;color:#a7f3d0;border:1px solid #1f2937;border-radius:8px;padding:8px;font-family:monospace;font-size:11px;box-sizing:border-box;"></textarea>
+      <textarea id="amvgg-out" readonly style="width:100%;height:110px;background:#020617;color:#86efac;border:1px solid #1e293b;border-radius:8px;padding:8px;font-family:monospace;font-size:11px;box-sizing:border-box;"></textarea>
     `;
 
-    document.body.appendChild(box);
-    box.querySelector("#amvgg-json-area").value = jsonText;
+    (document.body || document.documentElement).appendChild(panel);
+    panel.querySelector("#amvgg-out").value = json;
 
-    box.querySelector("#amvgg-close-btn").onclick = () => box.remove();
-
-    box.querySelector("#amvgg-rescan-btn").onclick = () => {
-      const fresh = collectPets();
-      window.__amvggPets = fresh;
-      showPanel(fresh);
+    panel.querySelector("#amvgg-x").onclick = () => {
+      closedByUser = true;
+      panel.remove();
     };
 
-    box.querySelector("#amvgg-copy-btn").onclick = async () => {
-      const area = box.querySelector("#amvgg-json-area");
+    panel.querySelector("#amvgg-scan").onclick = () => {
+      closedByUser = false;
+      panel.remove();
+      ensurePanel();
+    };
+
+    panel.querySelector("#amvgg-copy").onclick = async (e) => {
+      const ta = panel.querySelector("#amvgg-out");
       try {
-        await navigator.clipboard.writeText(jsonText);
+        await navigator.clipboard.writeText(json);
       } catch (_) {
-        area.select();
+        ta.select();
         document.execCommand("copy");
       }
-      box.querySelector("#amvgg-copy-btn").textContent = "Скопировано ✓";
+      e.target.textContent = "Скопировано ✓";
     };
 
-    box.querySelector("#amvgg-dl-btn").onclick = () => {
-      const blob = new Blob([jsonText], { type: "application/json" });
-      const blobUrl = URL.createObjectURL(blob);
+    panel.querySelector("#amvgg-save").onclick = () => {
+      const blob = new Blob([json], { type: "application/json" });
+      const u = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = blobUrl;
+      a.href = u;
       a.download = "amvgg-pets.json";
       document.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      setTimeout(() => URL.revokeObjectURL(u), 1000);
     };
   }
 
-  function run() {
-    setTimeout(() => {
-      const data = collectPets();
-      window.__amvggPets = data;
-      showPanel(data);
-    }, 1200);
-  }
-
-  if (document.readyState === "complete") {
-    run();
-  } else {
-    window.addEventListener("load", run, { once: true });
-  }
+  setTimeout(ensurePanel, 800);
+  setInterval(ensurePanel, 2500);
 })();
