@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         AMVGG Pets Value Exporter (Fast + Resume)
+// @name         AMVGG Pets Value Exporter (Fast + Resume + Variants Fix)
 // @namespace    https://amvgg.com/
-// @version      1.6.0
-// @description  Быстро собирает петов с amvgg.com, сохраняет прогресс и умеет продолжать после выхода из Safari
+// @version      1.7.0
+// @description  Собирает петов с amvgg.com со всеми комбинациями (nopotion..mfr), фильтрует баннеры и сохраняет прогресс
 // @match        https://amvgg.com/*
 // @grant        GM_setClipboard
 // @grant        GM_download
@@ -11,7 +11,7 @@
 (function () {
   "use strict";
 
-  const STORAGE_KEY = "amvgg_pets_progress_v16";
+  const STORAGE_KEY = "amvgg_pets_progress_v17";
 
   const VARIANTS = [
     "nopotion",
@@ -46,7 +46,9 @@
   const IGNORED_NAMES = new Set([
     "value", "demand", "trading", "info", "calculator", "value list",
     "login", "search pets", "search pets...", "f", "r", "n", "m",
-    "fr", "need trade help?", "join now!", "pet values", "baseless",
+    "fr", "nfr", "mfr", "nopotion", "no potion", "ride", "fly", "neon", "mega",
+    "need trade help?", "join now!", "pet values", "baseless", "discord",
+    "discord ad", "sponsor", "sponsored", "advertisement", "ad",
   ]);
 
   let isRunning = false;
@@ -59,6 +61,7 @@
       if (!raw) return;
       const obj = JSON.parse(raw);
       for (const [k, v] of Object.entries(obj || {})) {
+        if (isIgnoredKey(k)) continue;
         collectedMap.set(k, v);
       }
     } catch (_) {}
@@ -77,6 +80,10 @@
     } catch (_) {}
   }
 
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
   function slugify(name) {
     return String(name || "")
       .toLowerCase()
@@ -86,12 +93,40 @@
       .replace(/^_+|_+$/g, "");
   }
 
+  function isIgnoredKey(key) {
+    if (!key) return true;
+    const clean = key.replace(/_/g, " ").trim();
+    if (IGNORED_NAMES.has(key) || IGNORED_NAMES.has(clean)) return true;
+    if (/discord|sponsor|advert|promo|banner|cookie|privacy|terms/i.test(key)) return true;
+    return false;
+  }
+
+  function looksLikeAdOrNoise(el) {
+    if (!el) return true;
+    if (el.closest("#amvgg-panel")) return true;
+    if (el.querySelector("a[href*='discord.gg'], a[href*='discord.com/invite'], iframe, ins.adsbygoogle")) {
+      return true;
+    }
+    const raw = (el.innerText || "").toLowerCase();
+    if (/\bdiscord\b/.test(raw) && !/\bpet\b|\bvalue\b|\bdemand\b/.test(raw)) return true;
+    return false;
+  }
+
   function extractValue(text) {
     const clean = String(text || "").replace(/\s+/g, " ").trim();
-    const m = clean.match(/\bvalue\b[:\s]*([0-9]+(?:[.,][0-9]+)?)/i);
-    if (!m) return null;
-    const num = parseFloat(m[1].replace(",", "."));
-    return Number.isFinite(num) ? num : null;
+    const patterns = [
+      /\bvalue\b[:\s]*([0-9]+(?:[.,][0-9]+)?)/i,
+      /\best\.?\s*value\b[:\s]*([0-9]+(?:[.,][0-9]+)?)/i,
+      /\bval\b[:\s]*([0-9]+(?:[.,][0-9]+)?)/i,
+    ];
+    for (const re of patterns) {
+      const m = clean.match(re);
+      if (m) {
+        const num = parseFloat(m[1].replace(",", "."));
+        if (Number.isFinite(num)) return num;
+      }
+    }
+    return null;
   }
 
   function extractName(container, lines) {
@@ -103,7 +138,7 @@
         alt.length >= 2 &&
         alt.length <= 50 &&
         !IGNORED_NAMES.has(low) &&
-        !/icon|badge|potion|fly|ride|neon|mega|star|demand|value|banner|logo/i.test(low)
+        !/icon|badge|potion|fly|ride|neon|mega|star|demand|value|banner|logo|discord|ad/i.test(low)
       ) {
         return alt;
       }
@@ -113,10 +148,11 @@
       const line = rawLine.trim();
       const low = line.toLowerCase();
       if (!line || IGNORED_NAMES.has(low)) continue;
-      if (/^value\b/i.test(low) || /^demand\b/i.test(low)) continue;
+      if (/^value\b/i.test(low) || /^demand\b/i.test(low) || /^val\b/i.test(low)) continue;
       if (/^showing all\b/i.test(low)) continue;
       if (/^[0-9]+([.,][0-9]+)?$/.test(line)) continue;
       if (/^\d+\s*(months?|days?|weeks?|years?|hours?|mins?|sec)\s*ago$/i.test(low)) continue;
+      if (/discord/i.test(low)) continue;
       if (line.length >= 2 && line.length <= 50 && /[a-z]/i.test(line)) {
         return line;
       }
@@ -126,14 +162,17 @@
   }
 
   function findCardButtons(card) {
-    const btns = [...card.querySelectorAll("button, [role='button'], span, div, a")].filter((el) => {
-      if (el.children.length > 1) return false;
-      const t = (el.innerText || "").trim().toLowerCase();
-      return t === "f" || t === "r" || t === "n" || t === "m";
-    });
+    const candidates = [...card.querySelectorAll("button, [role='button'], span, div, a, label")].filter(
+      (el) => {
+        if (el.closest("#amvgg-panel")) return false;
+        if (el.children.length > 1) return false;
+        const t = (el.innerText || "").trim().toLowerCase();
+        return t === "f" || t === "r" || t === "n" || t === "m";
+      }
+    );
 
     const map = {};
-    for (const el of btns) {
+    for (const el of candidates) {
       const t = (el.innerText || "").trim().toLowerCase();
       if (!map[t]) map[t] = el;
     }
@@ -142,30 +181,42 @@
 
   function isActive(el) {
     if (!el) return false;
-    if (el.getAttribute("aria-pressed") === "true") return true;
+    if (el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-selected") === "true") {
+      return true;
+    }
     const cls = String(el.className || "").toLowerCase();
-    return /active|selected|checked|current|bg-/.test(cls);
+    return /\b(active|selected|checked|current)\b/.test(cls);
   }
 
   async function setModifiers(btnMap, desired) {
     const want = new Set(desired);
     let clicked = false;
+
+    // Сначала выключаем лишние модификаторы, затем включаем нужные
     for (const mod of ["n", "m", "f", "r"]) {
       const el = btnMap[mod];
       if (!el) continue;
-      const active = isActive(el);
-      const shouldBeActive = want.has(mod);
-      if (active !== shouldBeActive) {
+      if (isActive(el) && !want.has(mod)) {
         el.click();
         clicked = true;
       }
     }
+
+    for (const mod of ["n", "m", "f", "r"]) {
+      const el = btnMap[mod];
+      if (!el) continue;
+      if (!isActive(el) && want.has(mod)) {
+        el.click();
+        clicked = true;
+      }
+    }
+
     if (clicked) {
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(45);
     }
   }
 
-  async function readVariantsFast(card, baseVal, withVariantClicks) {
+  async function readVariants(card, baseVal, withVariantClicks) {
     const result = {};
     for (const v of VARIANTS) {
       result[v] = baseVal;
@@ -174,37 +225,71 @@
     if (!withVariantClicks) return result;
 
     const btnMap = findCardButtons(card);
-    if (Object.keys(btnMap).length === 0) return result;
+    const availableMods = ["n", "m", "f", "r"].filter((m) => btnMap[m]);
+    if (availableMods.length === 0) return result;
 
-    const initialActive = ["n", "m", "f", "r"].filter((m) => btnMap[m] && isActive(btnMap[m]));
+    const initialActive = availableMods.filter((m) => isActive(btnMap[m]));
 
-    // Быстрая проверка: меняет ли первый клик значение в карточке
-    await setModifiers(btnMap, ["r"]);
-    const afterTestVal = extractValue(card.innerText || "");
-    if (afterTestVal === null || afterTestVal === baseVal) {
-      await setModifiers(btnMap, initialActive);
-      return result;
-    }
+    // Пробуем прокликнуть все варианты и собрать значения
+    let anyChanged = false;
+    const tempValues = {};
 
     for (const variant of VARIANTS) {
       await setModifiers(btnMap, VARIANT_CLICKS[variant] || []);
-      const curVal = extractValue(card.innerText || "");
+      let curVal = extractValue(card.innerText || "");
+      if (curVal === null) {
+        // Иногда значение отображается чуть выше/ниже внутри родителя карточки
+        const parentVal = card.parentElement ? extractValue(card.parentElement.innerText || "") : null;
+        curVal = parentVal;
+      }
       if (curVal !== null) {
-        result[variant] = curVal;
+        tempValues[variant] = curVal;
+        if (curVal !== baseVal) {
+          anyChanged = true;
+        }
       }
     }
 
     await setModifiers(btnMap, initialActive);
+
+    if (anyChanged) {
+      for (const v of VARIANTS) {
+        if (typeof tempValues[v] === "number" && Number.isFinite(tempValues[v])) {
+          result[v] = tempValues[v];
+        }
+      }
+    }
+
     return result;
   }
 
-  async function harvestVisiblePets(withVariantClicks = false) {
-    let added = 0;
-    const nodes = [...document.querySelectorAll("div, li, article, section, a")];
+  function hasNestedPetCard(el) {
+    const children = [...el.children];
+    let matchingChildren = 0;
+    for (const child of children) {
+      if (extractValue(child.innerText || "") !== null && child.querySelector("img")) {
+        matchingChildren++;
+      }
+    }
+    return matchingChildren >= 2;
+  }
+
+  function hasAllVariantsPopulated(obj) {
+    if (!obj) return false;
+    return VARIANTS.every((v) => typeof obj[v] === "number" && Number.isFinite(obj[v]));
+  }
+
+  async function harvestVisiblePets(withVariantClicks = true) {
+    let addedOrUpdated = 0;
+    const nodes = [...document.querySelectorAll("div, li, article, section")];
 
     for (const el of nodes) {
+      if (stopRequested) break;
+      if (looksLikeAdOrNoise(el)) continue;
+      if (hasNestedPetCard(el)) continue;
+
       const text = el.innerText || "";
-      if (!text || text.length > 600) continue;
+      if (!text || text.length > 700) continue;
 
       const baseVal = extractValue(text);
       if (baseVal === null) continue;
@@ -212,23 +297,29 @@
       const lines = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       const name = extractName(el, lines);
       const key = slugify(name);
-      if (!key || IGNORED_NAMES.has(key)) continue;
+      if (isIgnoredKey(key)) continue;
 
       const existing = collectedMap.get(key);
-      if (!existing || (existing.fr === 0 && baseVal > 0)) {
-        const variantsObj = await readVariantsFast(el, baseVal, withVariantClicks);
+      const alreadyComplete =
+        existing &&
+        hasAllVariantsPopulated(existing) &&
+        !(existing.fr === 0 && baseVal > 0);
+
+      if (!alreadyComplete) {
+        const variantsObj = await readVariants(el, baseVal, withVariantClicks);
         collectedMap.set(key, variantsObj);
-        added++;
+        addedOrUpdated++;
       }
     }
 
-    if (added > 0) saveProgress();
-    return added;
+    if (addedOrUpdated > 0) saveProgress();
+    return addedOrUpdated;
   }
 
   function buildLua(petsMap) {
     const lines = ["return {"];
     for (const [key, variantsObj] of petsMap.entries()) {
+      if (isIgnoredKey(key)) continue;
       lines.push(`\t["${key}"] = {`);
       for (const v of VARIANTS) {
         lines.push(`\t\t["${v}"] = ${variantsObj[v] ?? 0},`);
@@ -252,9 +343,12 @@
   }
 
   async function exportNow() {
-    await harvestVisiblePets(false);
-    const luaText = buildLua(collectedMap);
-    const jsonText = JSON.stringify(Object.fromEntries(collectedMap), null, 2);
+    await harvestVisiblePets(true);
+    const cleanEntries = Object.fromEntries(
+      [...collectedMap.entries()].filter(([k]) => !isIgnoredKey(k))
+    );
+    const luaText = buildLua(new Map(Object.entries(cleanEntries)));
+    const jsonText = JSON.stringify(cleanEntries, null, 2);
 
     downloadFile("amvgg_pets.lua", luaText);
     downloadFile("amvgg_pets.json", jsonText, "application/json;charset=utf-8");
@@ -263,7 +357,7 @@
       GM_setClipboard(luaText);
     }
 
-    alert(`Выгружено петов: ${collectedMap.size}\nLua скопирован в буфер.`);
+    alert(`Выгружено петов: ${Object.keys(cleanEntries).length}\nLua скопирован в буфер.`);
   }
 
   function updateUI() {
@@ -289,11 +383,10 @@
     stopRequested = false;
     updateUI();
 
-    // Большой прыжок, чтобы брать больше петов за один проход
-    const stepPx = Math.max(1200, Math.floor(window.innerHeight * 2.5));
+    const stepPx = Math.max(900, Math.floor(window.innerHeight * 1.8));
     let idleSteps = 0;
 
-    await harvestVisiblePets(false);
+    await harvestVisiblePets(true);
     updateUI();
 
     while (!stopRequested) {
@@ -301,9 +394,9 @@
       const beforeCount = collectedMap.size;
 
       window.scrollBy({ top: stepPx, behavior: "instant" });
-      await new Promise((r) => setTimeout(r, 120));
+      await sleep(160);
 
-      await harvestVisiblePets(false);
+      await harvestVisiblePets(true);
       updateUI();
 
       const afterY = window.scrollY;
@@ -394,7 +487,11 @@
     updateUI();
   }
 
-  const observer = new MutationObserver(() => addPanel());
+  const observer = new MutationObserver(() => {
+    if (!document.getElementById("amvgg-panel") && document.body) {
+      addPanel();
+    }
+  });
   observer.observe(document.documentElement, { childList: true, subtree: true });
   addPanel();
 })();
