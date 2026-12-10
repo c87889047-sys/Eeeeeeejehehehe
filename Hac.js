@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AMVGG Pets Value Exporter
 // @namespace    https://amvgg.com/
-// @version      1.3.0
-// @description  Собирает значения петов с amvgg.com и экспортирует в Lua и JSON
+// @version      1.4.0
+// @description  Постепенно скроллит страницу, накапливает всех петов и экспортирует в Lua и JSON
 // @match        https://amvgg.com/*
 // @grant        GM_setClipboard
 // @grant        GM_download
@@ -20,8 +20,12 @@
   const IGNORED_NAMES = new Set([
     "value", "demand", "trading", "info", "calculator", "value list",
     "login", "search pets", "search pets...", "f", "r", "n", "m",
-    "fr", "need trade help?", "join now!",
+    "fr", "need trade help?", "join now!", "pet values", "baseless",
   ]);
+
+  let isRunning = false;
+  let stopRequested = false;
+  const collectedMap = new Map();
 
   function slugify(name) {
     return String(name || "")
@@ -34,7 +38,6 @@
 
   function extractValue(text) {
     const clean = String(text || "").replace(/\s+/g, " ").trim();
-    // Ищем "Value 5.6" или "Value: 0.003"
     const m = clean.match(/\bvalue\b[:\s]*([0-9]+(?:[.,][0-9]+)?)/i);
     if (!m) return null;
     const num = parseFloat(m[1].replace(",", "."));
@@ -42,7 +45,22 @@
   }
 
   function extractName(container, lines) {
-    // 1. Пробуем строки текста (обычно имя пета идёт первой осмысленной строкой в карточке)
+    // 1. Сначала пробуем alt картинки внутри карточки (обычно там чистое имя пета)
+    const imgs = [...container.querySelectorAll("img[alt]")];
+    for (const img of imgs) {
+      const alt = (img.alt || "").trim();
+      const low = alt.toLowerCase();
+      if (
+        alt.length >= 2 &&
+        alt.length <= 50 &&
+        !IGNORED_NAMES.has(low) &&
+        !/icon|badge|potion|fly|ride|neon|mega|star|demand|value|banner|logo/i.test(low)
+      ) {
+        return alt;
+      }
+    }
+
+    // 2. Затем смотрим строки текста внутри карточки
     for (const rawLine of lines) {
       const line = rawLine.trim();
       const low = line.toLowerCase();
@@ -56,26 +74,11 @@
       }
     }
 
-    // 2. Фолбэк: alt у картинки внутри карточки
-    const imgs = [...container.querySelectorAll("img[alt]")];
-    for (const img of imgs) {
-      const alt = (img.alt || "").trim();
-      const low = alt.toLowerCase();
-      if (
-        alt.length >= 2 &&
-        alt.length <= 50 &&
-        !IGNORED_NAMES.has(low) &&
-        !/icon|badge|potion|fly|ride|neon|mega|star|demand|value/i.test(low)
-      ) {
-        return alt;
-      }
-    }
-
     return "";
   }
 
-  function scrapePets() {
-    const map = new Map();
+  function harvestVisiblePets() {
+    let addedOrUpdated = 0;
     const nodes = [...document.querySelectorAll("div, li, article, section, a")];
 
     for (const el of nodes) {
@@ -88,17 +91,18 @@
       const lines = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       const name = extractName(el, lines);
       const key = slugify(name);
-      if (!key) continue;
+      if (!key || IGNORED_NAMES.has(key)) continue;
 
-      // Если ключ уже есть, сохраняем ненулевое значение
-      if (!map.has(key)) {
-        map.set(key, val);
-      } else if (map.get(key) === 0 && val > 0) {
-        map.set(key, val);
+      if (!collectedMap.has(key)) {
+        collectedMap.set(key, val);
+        addedOrUpdated++;
+      } else if (collectedMap.get(key) === 0 && val > 0) {
+        collectedMap.set(key, val);
+        addedOrUpdated++;
       }
     }
 
-    return map;
+    return addedOrUpdated;
   }
 
   function buildLua(petsMap) {
@@ -126,10 +130,11 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  function runExport() {
-    const petsMap = scrapePets();
-    const luaText = buildLua(petsMap);
-    const jsonText = JSON.stringify(Object.fromEntries(petsMap), null, 2);
+  function finishAndExport() {
+    harvestVisiblePets();
+
+    const luaText = buildLua(collectedMap);
+    const jsonText = JSON.stringify(Object.fromEntries(collectedMap), null, 2);
 
     downloadFile("amvgg_pets.lua", luaText);
     downloadFile("amvgg_pets.json", jsonText, "application/json;charset=utf-8");
@@ -138,8 +143,61 @@
       GM_setClipboard(luaText);
     }
 
-    const nonZero = [...petsMap.values()].filter((v) => v > 0).length;
-    alert(`Найдено петов: ${petsMap.size} (value > 0: ${nonZero})\nLua скопирован в буфер.`);
+    const nonZero = [...collectedMap.values()].filter((v) => v > 0).length;
+    alert(
+      `Готово! Всего петов: ${collectedMap.size} (value > 0: ${nonZero})\nLua скопирован в буфер.`
+    );
+  }
+
+  function updateButtonLabel(label) {
+    const btn = document.getElementById("amvgg-export-btn");
+    if (btn) btn.textContent = label;
+  }
+
+  async function runScrollExport() {
+    if (isRunning) {
+      stopRequested = true;
+      return;
+    }
+
+    isRunning = true;
+    stopRequested = false;
+    collectedMap.clear();
+
+    const stepPx = Math.max(400, Math.floor(window.innerHeight * 0.8));
+    let idleSteps = 0;
+
+    harvestVisiblePets();
+    updateButtonLabel(`Scrolling... (${collectedMap.size}) — Tap to Stop`);
+
+    while (!stopRequested) {
+      const beforeY = window.scrollY;
+      const beforeCount = collectedMap.size;
+
+      window.scrollBy({ top: stepPx, behavior: "instant" });
+      await new Promise((r) => setTimeout(r, 350));
+
+      harvestVisiblePets();
+      updateButtonLabel(`Scrolling... (${collectedMap.size}) — Tap to Stop`);
+
+      const afterY = window.scrollY;
+      const atBottom =
+        window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 20;
+
+      if (afterY === beforeY && collectedMap.size === beforeCount) {
+        idleSteps++;
+      } else {
+        idleSteps = 0;
+      }
+
+      if (atBottom && idleSteps >= 4) break;
+      if (idleSteps >= 12) break;
+    }
+
+    isRunning = false;
+    stopRequested = false;
+    updateButtonLabel("Export Pets (Lua + JSON)");
+    finishAndExport();
   }
 
   function addButton() {
@@ -164,7 +222,7 @@
       boxShadow: "0 4px 12px rgba(0,0,0,0.25)",
     });
 
-    btn.addEventListener("click", runExport);
+    btn.addEventListener("click", runScrollExport);
     document.body.appendChild(btn);
   }
 
