@@ -1,232 +1,154 @@
 // ==UserScript==
-// @name         AMVGG Pets Value Extractor
+// @name         AMVGG Pets Value Exporter
 // @namespace    https://amvgg.com/
-// @version      1.1.0
-// @description  Собирает питомцев с amvgg.com/values/pets, показывает наш оффер и сидит внизу слева
-// @match        *://*/*
-// @run-at       document-end
-// @grant        none
+// @version      1.0.0
+// @description  Собирает значения петов с amvgg.com/values/pets и экспортирует в JSON и Lua
+// @match        https://amvgg.com/values/pets*
+// @grant        GM_setClipboard
+// @grant        GM_download
 // ==/UserScript==
 
-(() => {
-  if (!location.hostname.includes("amvgg.com")) return;
+(function () {
+  "use strict";
 
-  // Здесь можно отмечать наши выбранные названия петов в нижнем регистре, чтобы видеть «Наш оффер»
-  const OUR_OFFER_PETS = new Set([
-    // например: "bat dragon", "shadow dragon", "cow"
-  ]);
+  const VARIANTS = [
+    "r_nopotion", "r_r", "r_f", "r_fr",
+    "n_nopotion", "n_r", "n_f", "n_fr",
+    "m_nopotion", "m_r", "m_f", "m_fr",
+  ];
 
-  const humanizeSlug = (slug) =>
-    decodeURIComponent(slug || "")
-      .replace(/_/g, " ")
-      .replace(/\s+/g, " ")
+  function slugify(name) {
+    return String(name || "")
+      .toLowerCase()
       .trim()
-      .toLowerCase();
+      .replace(/['’]/g, "")
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+  }
 
-  const extractPetsFromPage = () => {
-    const found = new Map();
+  function parseNum(val) {
+    const m = String(val ?? "").replace(",", ".").match(/-?\d+(\.\d+)?/);
+    return m ? parseFloat(m[0]) : 0;
+  }
 
-    document.querySelectorAll('a[href*="/pet/"]').forEach((a) => {
-      try {
-        const u = new URL(a.href, location.origin);
-        const m = u.pathname.match(/\/pet\/([^/?#]+)/i);
-        if (m && m[1]) {
-          const name = humanizeSlug(m[1]);
-          if (name && !found.has(name)) {
-            found.set(name, { name, value: null, url: a.href });
-          }
-        }
-      } catch (_) {}
-    });
+  function downloadFile(filename, content, mime = "text/plain;charset=utf-8") {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 
-    const walker = document.createTreeWalker(
-      document.body || document.documentElement,
-      NodeFilter.SHOW_ELEMENT
-    );
+  async function autoScrollPage() {
+    let lastHeight = 0;
+    for (let i = 0; i < 50; i++) {
+      window.scrollTo(0, document.body.scrollHeight);
+      await new Promise((r) => setTimeout(r, 300));
+      const newHeight = document.body.scrollHeight;
+      if (newHeight === lastHeight && i > 4) break;
+      lastHeight = newHeight;
+    }
+    window.scrollTo(0, 0);
+  }
 
-    const petNamesSorted = Array.from(found.keys()).sort((a, b) => b.length - a.length);
+  function scrapeCurrentDom() {
+    const map = new Map();
+    const links = document.querySelectorAll('a[href*="/values/pets/"]');
 
-    let el = walker.currentNode;
-    while (el) {
-      const txt = (el.innerText || "").replace(/\s+/g, " ").trim();
-      if (txt.length > 0 && txt.length < 220 && /value/i.test(txt)) {
-        const valMatch = txt.match(/value\s*[:\-]?\s*([0-9]+(?:\.[0-9]+)?)/i);
-        if (valMatch) {
-          const numVal = Number(valMatch[1]);
-          const lowerTxt = txt.toLowerCase();
-          for (const petName of petNamesSorted) {
-            if (lowerTxt.includes(petName)) {
-              const entry = found.get(petName);
-              if (entry && entry.value === null && !Number.isNaN(numVal)) {
-                entry.value = numVal;
-              }
-              break;
-            }
-          }
+    for (const a of links) {
+      const href = a.getAttribute("href") || "";
+      const slugFromHref = slugify(href.split("/values/pets/")[1]?.split(/[?#]/)[0] || "");
+      const card = a.closest("div, li, article, tr") || a;
+
+      const lines = (card.innerText || "")
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const rawTitle = (a.innerText || "").trim() || lines[0] || slugFromHref;
+      const key = slugify(rawTitle) || slugFromHref;
+      if (!key) continue;
+
+      // Ищем числовое значение в тексте карточки
+      let val = 0;
+      for (const line of lines) {
+        if (/^\d+(\.\d+)?$/.test(line)) {
+          val = parseNum(line);
+          break;
         }
       }
-      el = walker.nextNode();
-    }
 
-    return Array.from(found.values());
-  };
-
-  const calcOurOffer = (items) => {
-    if (!OUR_OFFER_PETS.size) {
-      return { count: 0, total: 0, missing: [] };
-    }
-    const mapByName = new Map(items.map((x) => [x.name, x.value]));
-    let total = 0;
-    let count = 0;
-    const missing = [];
-
-    for (const petName of OUR_OFFER_PETS) {
-      count += 1;
-      const v = mapByName.get(petName);
-      if (typeof v === "number") {
-        total += v;
-      } else {
-        missing.push(petName);
+      if (!map.has(key) || (map.get(key) === 0 && val > 0)) {
+        map.set(key, val);
       }
     }
 
-    return {
-      count,
-      total: Math.round(total * 1000) / 1000,
-      missing,
-    };
-  };
+    return map;
+  }
 
-  const toLuauBlock = (items) => {
-    const withVal = items.filter((x) => x.value !== null);
-    const lines = [
-      `-- Собрано с ${location.href} (всего найдено ссылок/петов: ${items.length}, с Value на странице: ${withVal.length})`,
-    ];
-
-    for (const item of items) {
-      const v = item.value !== null ? item.value : 0;
-      const safeKey = item.name.replace(/"/g, '\\"');
-      lines.push(
-        `\t["${safeKey}"] = { r_nopotion = ${v}, r_ride = ${v}, r_fly = ${v}, r_fr = ${v}, n_nopotion = ${v}, n_ride = ${v}, n_fly = ${v}, n_fr = ${v}, m_nopotion = ${v}, m_ride = ${v}, m_fly = ${v}, m_fr = ${v} },`
-      );
+  function buildLua(petsMap) {
+    const lines = ["return {"];
+    for (const [key, val] of petsMap.entries()) {
+      lines.push(`\t["${key}"] = {`);
+      for (const v of VARIANTS) {
+        lines.push(`\t\t["${v}"] = ${val},`);
+      }
+      lines.push("\t},");
     }
-
+    lines.push("}");
     return lines.join("\n");
-  };
+  }
 
-  const showPanel = (items) => {
-    const existing = document.getElementById("__amvgg_extractor_panel");
-    if (existing) existing.remove();
+  async function runExport(withScroll = true) {
+    if (withScroll) {
+      await autoScrollPage();
+    }
 
-    const luauCode = toLuauBlock(items);
-    const offer = calcOurOffer(items);
-    const withValCount = items.filter((x) => x.value !== null).length;
-    window.__amvggExtractedPets = items;
-    window.__amvggLuauBlock = luauCode;
-    window.__amvggOurOffer = offer;
+    const petsMap = scrapeCurrentDom();
+    const luaText = buildLua(petsMap);
+    const jsonText = JSON.stringify(Object.fromEntries(petsMap), null, 2);
 
-    const panel = document.createElement("div");
-    panel.id = "__amvgg_extractor_panel";
-    panel.style.cssText = [
-      "position:fixed",
-      "bottom:12px",
-      "left:12px",
-      "z-index:2147483647",
-      "width:min(94vw,440px)",
-      "background:#16181f",
-      "color:#f3f5fa",
-      "border:1px solid #3a4054",
-      "border-radius:10px",
-      "padding:10px",
-      "font-family:monospace",
-      "font-size:12px",
-      "box-shadow:0 8px 24px rgba(0,0,0,0.45)",
-      "display:flex",
-      "flex-direction:column",
-      "gap:8px",
-    ].join(";");
+    downloadFile("amvgg_pets.lua", luaText);
+    downloadFile("amvgg_pets.json", jsonText, "application/json;charset=utf-8");
 
-    const info = document.createElement("div");
-    info.textContent = `AMVGG Pets: ${items.length} | С Value: ${withValCount}`;
-    info.style.fontWeight = "bold";
+    if (typeof GM_setClipboard === "function") {
+      GM_setClipboard(luaText);
+    }
 
-    const ourOfferBox = document.createElement("div");
-    ourOfferBox.style.cssText =
-      "background:#1f2433;border:1px solid #343c54;border-radius:6px;padding:6px 8px;color:#b8d0ff;font-size:11px;";
-    ourOfferBox.textContent = offer.count
-      ? `Наш оффер: ${offer.count} шт. | Сумма: ${offer.total}${
-          offer.missing.length ? ` (без value: ${offer.missing.join(", ")})` : ""
-        }`
-      : `Наш оффер: 0 шт. (впиши имена в OUR_OFFER_PETS в коде)`;
+    const nonZero = [...petsMap.values()].filter((v) => v > 0).length;
+    alert(`Готово! Найдено: ${petsMap.size}, с value > 0: ${nonZero}. Lua скопирован в буфер.`);
+  }
 
-    const area = document.createElement("textarea");
-    area.value = luauCode;
-    area.readOnly = true;
-    area.style.cssText = [
-      "width:100%",
-      "height:190px",
-      "background:#0e1015",
-      "color:#9ef0b8",
-      "border:1px solid #2b3040",
-      "border-radius:6px",
-      "padding:6px",
-      "font-size:11px",
-      "box-sizing:border-box",
-    ].join(";");
+  function addButton() {
+    if (document.getElementById("amvgg-export-btn")) return;
 
-    const row = document.createElement("div");
-    row.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
-
-    const copyBtn = document.createElement("button");
-    copyBtn.textContent = "Копировать Luau";
-    copyBtn.style.cssText =
-      "padding:6px 10px;border:none;border-radius:6px;background:#3a7df0;color:#fff;font-weight:bold;cursor:pointer;";
-    copyBtn.addEventListener("click", () => {
-      area.focus();
-      area.select();
-      let ok = false;
-      try {
-        ok = document.execCommand("copy");
-      } catch (_) {}
-
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard
-          .writeText(luauCode)
-          .then(() => {
-            copyBtn.textContent = "Скопировано!";
-          })
-          .catch(() => {
-            copyBtn.textContent = ok ? "Скопировано!" : "Выделено — скопируй";
-          });
-      } else {
-        copyBtn.textContent = ok ? "Скопировано!" : "Выделено — скопируй";
-      }
+    const btn = document.createElement("button");
+    btn.id = "amvgg-export-btn";
+    btn.textContent = "Export Pets (Lua + JSON)";
+    Object.assign(btn.style, {
+      position: "fixed",
+      right: "16px",
+      bottom: "16px",
+      zIndex: "999999",
+      padding: "10px 14px",
+      borderRadius: "8px",
+      border: "none",
+      background: "#2563eb",
+      color: "#fff",
+      fontWeight: "600",
+      cursor: "pointer",
+      boxShadow: "0 4px 12px rgba(0,0,0,0.25)",
     });
 
-    const rescanBtn = document.createElement("button");
-    rescanBtn.textContent = "Пересканировать";
-    rescanBtn.style.cssText =
-      "padding:6px 10px;border:none;border-radius:6px;background:#2e9f61;color:#fff;font-weight:bold;cursor:pointer;";
-    rescanBtn.addEventListener("click", () => showPanel(extractPetsFromPage()));
+    btn.addEventListener("click", () => runExport(true));
+    document.body.appendChild(btn);
+  }
 
-    const closeBtn = document.createElement("button");
-    closeBtn.textContent = "Закрыть";
-    closeBtn.style.cssText =
-      "padding:6px 10px;border:none;border-radius:6px;background:#363b4d;color:#fff;cursor:pointer;";
-    closeBtn.addEventListener("click", () => panel.remove());
-
-    row.appendChild(copyBtn);
-    row.appendChild(rescanBtn);
-    row.appendChild(closeBtn);
-    panel.appendChild(info);
-    panel.appendChild(ourOfferBox);
-    panel.appendChild(area);
-    panel.appendChild(row);
-
-    (document.body || document.documentElement).appendChild(panel);
-  };
-
-  setTimeout(() => {
-    showPanel(extractPetsFromPage());
-  }, 1800);
+  const observer = new MutationObserver(() => addButton());
+  observer.observe(document.documentElement, { childList: true, subtree: true });
+  addButton();
 })();
