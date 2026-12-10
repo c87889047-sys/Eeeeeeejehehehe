@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         AMVGG Pets Value Exporter (Variants)
+// @name         AMVGG Pets Value Exporter (Fast + Resume)
 // @namespace    https://amvgg.com/
-// @version      1.5.0
-// @description  Собирает петов с amvgg.com по 12 видам (nopotion, r, f, fr, n, nr, nf, nfr, m, mr, mf, mfr)
+// @version      1.6.0
+// @description  Быстро собирает петов с amvgg.com, сохраняет прогресс и умеет продолжать после выхода из Safari
 // @match        https://amvgg.com/*
 // @grant        GM_setClipboard
 // @grant        GM_download
@@ -10,6 +10,8 @@
 
 (function () {
   "use strict";
+
+  const STORAGE_KEY = "amvgg_pets_progress_v16";
 
   const VARIANTS = [
     "nopotion",
@@ -26,7 +28,6 @@
     "mfr",
   ];
 
-  // Какие кнопки/модификаторы нажимать для каждой комбинации
   const VARIANT_CLICKS = {
     nopotion: [],
     r: ["r"],
@@ -51,6 +52,30 @@
   let isRunning = false;
   let stopRequested = false;
   const collectedMap = new Map();
+
+  function loadProgress() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const obj = JSON.parse(raw);
+      for (const [k, v] of Object.entries(obj || {})) {
+        collectedMap.set(k, v);
+      }
+    } catch (_) {}
+  }
+
+  function saveProgress() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(collectedMap)));
+    } catch (_) {}
+  }
+
+  function clearProgress() {
+    collectedMap.clear();
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch (_) {}
+  }
 
   function slugify(name) {
     return String(name || "")
@@ -101,7 +126,6 @@
   }
 
   function findCardButtons(card) {
-    // Ищем внутри карточки кликабельные элементы с текстом F / R / N / M
     const btns = [...card.querySelectorAll("button, [role='button'], span, div, a")].filter((el) => {
       if (el.children.length > 1) return false;
       const t = (el.innerText || "").trim().toLowerCase();
@@ -118,14 +142,14 @@
 
   function isActive(el) {
     if (!el) return false;
-    const aria = el.getAttribute("aria-pressed");
-    if (aria === "true") return true;
+    if (el.getAttribute("aria-pressed") === "true") return true;
     const cls = String(el.className || "").toLowerCase();
     return /active|selected|checked|current|bg-/.test(cls);
   }
 
   async function setModifiers(btnMap, desired) {
     const want = new Set(desired);
+    let clicked = false;
     for (const mod of ["n", "m", "f", "r"]) {
       const el = btnMap[mod];
       if (!el) continue;
@@ -133,24 +157,34 @@
       const shouldBeActive = want.has(mod);
       if (active !== shouldBeActive) {
         el.click();
-        await new Promise((r) => setTimeout(r, 40));
+        clicked = true;
       }
+    }
+    if (clicked) {
+      await new Promise((r) => setTimeout(r, 15));
     }
   }
 
-  async function readVariantsForCard(card, baseVal) {
+  async function readVariantsFast(card, baseVal, withVariantClicks) {
     const result = {};
     for (const v of VARIANTS) {
       result[v] = baseVal;
     }
 
+    if (!withVariantClicks) return result;
+
     const btnMap = findCardButtons(card);
-    const availableCount = Object.keys(btnMap).length;
-    if (availableCount === 0) {
-      return result;
-    }
+    if (Object.keys(btnMap).length === 0) return result;
 
     const initialActive = ["n", "m", "f", "r"].filter((m) => btnMap[m] && isActive(btnMap[m]));
+
+    // Быстрая проверка: меняет ли первый клик значение в карточке
+    await setModifiers(btnMap, ["r"]);
+    const afterTestVal = extractValue(card.innerText || "");
+    if (afterTestVal === null || afterTestVal === baseVal) {
+      await setModifiers(btnMap, initialActive);
+      return result;
+    }
 
     for (const variant of VARIANTS) {
       await setModifiers(btnMap, VARIANT_CLICKS[variant] || []);
@@ -160,13 +194,12 @@
       }
     }
 
-    // Возвращаем исходное состояние переключателей карточки
     await setModifiers(btnMap, initialActive);
     return result;
   }
 
-  async function harvestVisiblePets() {
-    let changed = 0;
+  async function harvestVisiblePets(withVariantClicks = false) {
+    let added = 0;
     const nodes = [...document.querySelectorAll("div, li, article, section, a")];
 
     for (const el of nodes) {
@@ -183,13 +216,14 @@
 
       const existing = collectedMap.get(key);
       if (!existing || (existing.fr === 0 && baseVal > 0)) {
-        const variantsObj = await readVariantsForCard(el, baseVal);
+        const variantsObj = await readVariantsFast(el, baseVal, withVariantClicks);
         collectedMap.set(key, variantsObj);
-        changed++;
+        added++;
       }
     }
 
-    return changed;
+    if (added > 0) saveProgress();
+    return added;
   }
 
   function buildLua(petsMap) {
@@ -217,9 +251,8 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  async function finishAndExport() {
-    await harvestVisiblePets();
-
+  async function exportNow() {
+    await harvestVisiblePets(false);
     const luaText = buildLua(collectedMap);
     const jsonText = JSON.stringify(Object.fromEntries(collectedMap), null, 2);
 
@@ -230,15 +263,23 @@
       GM_setClipboard(luaText);
     }
 
-    alert(`Готово! Собрано петов: ${collectedMap.size}\nLua скопирован в буфер.`);
+    alert(`Выгружено петов: ${collectedMap.size}\nLua скопирован в буфер.`);
   }
 
-  function updateButtonLabel(label) {
-    const btn = document.getElementById("amvgg-export-btn");
-    if (btn) btn.textContent = label;
+  function updateUI() {
+    const mainBtn = document.getElementById("amvgg-main-btn");
+    if (!mainBtn) return;
+    if (isRunning) {
+      mainBtn.textContent = `Running (${collectedMap.size}) — Stop & Export`;
+    } else {
+      mainBtn.textContent =
+        collectedMap.size > 0
+          ? `Resume Scan (${collectedMap.size} saved)`
+          : "Fast Scan Pets";
+    }
   }
 
-  async function runScrollExport() {
+  async function runFastScan() {
     if (isRunning) {
       stopRequested = true;
       return;
@@ -246,27 +287,28 @@
 
     isRunning = true;
     stopRequested = false;
-    collectedMap.clear();
+    updateUI();
 
-    const stepPx = Math.max(400, Math.floor(window.innerHeight * 0.8));
+    // Большой прыжок, чтобы брать больше петов за один проход
+    const stepPx = Math.max(1200, Math.floor(window.innerHeight * 2.5));
     let idleSteps = 0;
 
-    await harvestVisiblePets();
-    updateButtonLabel(`Scrolling... (${collectedMap.size}) — Tap to Stop`);
+    await harvestVisiblePets(false);
+    updateUI();
 
     while (!stopRequested) {
       const beforeY = window.scrollY;
       const beforeCount = collectedMap.size;
 
       window.scrollBy({ top: stepPx, behavior: "instant" });
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise((r) => setTimeout(r, 120));
 
-      await harvestVisiblePets();
-      updateButtonLabel(`Scrolling... (${collectedMap.size}) — Tap to Stop`);
+      await harvestVisiblePets(false);
+      updateUI();
 
       const afterY = window.scrollY;
       const atBottom =
-        window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 20;
+        window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 30;
 
       if (afterY === beforeY && collectedMap.size === beforeCount) {
         idleSteps++;
@@ -274,29 +316,38 @@
         idleSteps = 0;
       }
 
-      if (atBottom && idleSteps >= 4) break;
-      if (idleSteps >= 12) break;
+      if (atBottom && idleSteps >= 3) break;
+      if (idleSteps >= 8) break;
     }
 
     isRunning = false;
     stopRequested = false;
-    updateButtonLabel("Export Pets (Lua + JSON)");
-    await finishAndExport();
+    updateUI();
+    await exportNow();
   }
 
-  function addButton() {
-    if (document.getElementById("amvgg-export-btn")) return;
+  function addPanel() {
+    if (document.getElementById("amvgg-panel")) return;
     if (!document.body) return;
 
-    const btn = document.createElement("button");
-    btn.id = "amvgg-export-btn";
-    btn.textContent = "Export Pets (Lua + JSON)";
-    Object.assign(btn.style, {
+    loadProgress();
+
+    const panel = document.createElement("div");
+    panel.id = "amvgg-panel";
+    Object.assign(panel.style, {
       position: "fixed",
-      right: "16px",
-      bottom: "16px",
+      right: "14px",
+      bottom: "14px",
       zIndex: "999999",
-      padding: "10px 14px",
+      display: "flex",
+      gap: "8px",
+      alignItems: "center",
+    });
+
+    const mainBtn = document.createElement("button");
+    mainBtn.id = "amvgg-main-btn";
+    Object.assign(mainBtn.style, {
+      padding: "10px 12px",
       borderRadius: "8px",
       border: "none",
       background: "#2563eb",
@@ -305,12 +356,45 @@
       cursor: "pointer",
       boxShadow: "0 4px 12px rgba(0,0,0,0.25)",
     });
+    mainBtn.addEventListener("click", runFastScan);
 
-    btn.addEventListener("click", runScrollExport);
-    document.body.appendChild(btn);
+    const exportBtn = document.createElement("button");
+    exportBtn.textContent = "Export";
+    Object.assign(exportBtn.style, {
+      padding: "10px 12px",
+      borderRadius: "8px",
+      border: "none",
+      background: "#16a34a",
+      color: "#fff",
+      fontWeight: "600",
+      cursor: "pointer",
+      boxShadow: "0 4px 12px rgba(0,0,0,0.25)",
+    });
+    exportBtn.addEventListener("click", exportNow);
+
+    const resetBtn = document.createElement("button");
+    resetBtn.textContent = "Reset";
+    Object.assign(resetBtn.style, {
+      padding: "10px 10px",
+      borderRadius: "8px",
+      border: "none",
+      background: "#dc2626",
+      color: "#fff",
+      fontWeight: "600",
+      cursor: "pointer",
+      boxShadow: "0 4px 12px rgba(0,0,0,0.25)",
+    });
+    resetBtn.addEventListener("click", () => {
+      clearProgress();
+      updateUI();
+    });
+
+    panel.append(mainBtn, exportBtn, resetBtn);
+    document.body.appendChild(panel);
+    updateUI();
   }
 
-  const observer = new MutationObserver(() => addButton());
+  const observer = new MutationObserver(() => addPanel());
   observer.observe(document.documentElement, { childList: true, subtree: true });
-  addButton();
+  addPanel();
 })();
